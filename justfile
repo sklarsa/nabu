@@ -22,3 +22,22 @@ test *args:
 # Watch the board's log
 monitor:
     espflash monitor --chip esp32s3 --non-interactive
+
+# Build the training image (Docker)
+train-image:
+    docker build -t odysseus-train training
+
+# Run a command inside the training image, repo mounted at /repo
+[positional-arguments]
+train-run *args:
+    docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v "$PWD":/repo -w /repo odysseus-train "$@"
+
+# Regenerate frontend tables, reference vectors and model exports (in the training image)
+golden:
+    just train-run sh -c 'L=/opt/pmf/tensorflow/lite/experimental/microfrontend/lib; \
+        g++ -O1 -DFIXED_POINT=16 -I/opt/pmf -I/opt/pmf/kissfft -o /tmp/frontend_dump training/frontend_dump.cc \
+        $L/fft.cc $L/fft_util.cc $L/filterbank.cc $L/filterbank_util.cc $L/frontend.cc $L/frontend_util.cc \
+        $L/log_lut.cc $L/log_scale.cc $L/log_scale_util.cc $L/noise_reduction.cc $L/noise_reduction_util.cc \
+        $L/pcan_gain_control.cc $L/pcan_gain_control_util.cc $L/window.cc $L/window_util.cc \
+        && /tmp/frontend_dump > src/wake/frontend_tables.rs && python3 training/golden.py frontend \
+        && for m in vad okay_nabu; do python3 training/export_model.py models/$m/$m.tflite models/$m/$m.json models/$m $m && python3 training/golden.py model $m; done'

@@ -7,6 +7,8 @@ import json
 import os
 import sys
 import tomllib
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import uvicorn
 from fastapi import FastAPI, WebSocket
@@ -43,6 +45,14 @@ def load_config(path: str) -> dict:
         c = tomllib.load(f)
     c["llm"]["key"] = os.environ[c["llm"]["key_env"]]
     return c
+
+
+def system_prompt(cfg: dict, now: datetime) -> str:
+    """The LLM's system prompt with {now} as the local date and time (it has no clock)."""
+    tz = cfg.get("timezone", "UTC")
+    t = now.astimezone(ZoneInfo(tz))
+    stamp = f"{t:%A, %B} {t.day}, {t.year}, {t.hour % 12 or 12}:{t:%M %p} ({tz})"
+    return cfg["llm"]["system"].replace("{now}", stamp)
 
 
 def setup_logging(log_text: bool, sink=sys.stderr):
@@ -136,7 +146,7 @@ async def run_session(ws: WebSocket, cfg: dict):
     for fn in (web_search, read_page):
         llm.register_direct_function(fn)
 
-    ctx = LLMContext([{"role": "system", "content": L["system"]}],
+    ctx = LLMContext([{"role": "system", "content": system_prompt(cfg, datetime.now(ZoneInfo("UTC")))}],
                      tools=ToolsSchema(standard_tools=[web_search, read_page]))
     agg = LLMContextAggregatorPair(ctx, user_params=LLMUserAggregatorParams(
         vad_analyzer=SileroVADAnalyzer(),
@@ -146,7 +156,6 @@ async def run_session(ws: WebSocket, cfg: dict):
     task = PipelineTask(Pipeline([transport.input(), stt, agg.user(), llm, tts,
                                   transport.output(), Events(send), agg.assistant()]),
                         params=PipelineParams(enable_metrics=True))
-    errors = 0
 
     async def end_if_silent():
         # Pipecat's idle timer starts only after the bot has spoken; this covers the wake
@@ -171,20 +180,10 @@ async def run_session(ws: WebSocket, cfg: dict):
         logger.info("idle: ending session")
         await task.queue_frame(EndFrame())
 
-    @agg.assistant().event_handler("on_assistant_turn_stopped")
-    async def on_assistant_done(_agg, *args):
-        nonlocal errors
-        errors = 0
-
     @task.event_handler("on_pipeline_error")
     async def on_error(_task, frame):
-        nonlocal errors
-        errors += 1
-        logger.warning(f"pipeline error {errors}: {frame}")
-        if errors >= 3:
-            await task.queue_frame(EndFrame())
-        else:
-            await task.queue_frame(TTSSpeakFrame(SORRY))
+        logger.warning(f"pipeline error: {frame}")
+        await task.queue_frame(TTSSpeakFrame(SORRY))
 
     @transport.event_handler("on_session_timeout")
     async def on_cap(_t, _ws):

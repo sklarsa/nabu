@@ -4,7 +4,9 @@ import unittest
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
                                    InputAudioRawFrame, OutputAudioRawFrame, TextFrame)
 
-from bot import DeviceSerializer, event_for, load_config, setup_logging
+from bot import DeviceSerializer, event_for, load_config, setup_logging, system_prompt
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from loguru import logger
 
 
@@ -42,8 +44,17 @@ class ConfigTest(unittest.TestCase):
         c = load_config("/app/odysseus.toml")
         self.assertEqual((c["idle_secs"], c["session_cap_secs"]), (6, 300))
         self.assertEqual(c["llm"]["key"], "k")
-        self.assertEqual(c["llm"]["extra"], {"reasoning_effort": "none"})
+        self.assertEqual(c["llm"]["extra"],
+                         {"extra_body": {"reasoning_effort": "low", "thinking_token_budget": 192}})
         self.assertIn("web_search", c["llm"]["system"])
+
+
+class PromptTest(unittest.TestCase):
+    def test_now_filled_in_local_time(self):
+        cfg = {"timezone": "America/New_York", "llm": {"system": "It is {now}. Be brief."}}
+        now = datetime(2026, 12, 1, 21, 5, tzinfo=ZoneInfo("UTC"))
+        self.assertEqual(system_prompt(cfg, now),
+                         "It is Tuesday, December 1, 2026, 4:05 PM (America/New_York). Be brief.")
 
 
 class LoggingTest(unittest.TestCase):

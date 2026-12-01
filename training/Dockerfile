@@ -17,6 +17,11 @@ RUN pip install --no-cache-dir \
         tflite==2.18.0 \
         scipy
 
+# piper_train isn't in the package; the generator imports it from the source tree
+RUN git clone -q https://github.com/rhasspy/piper-sample-generator /opt/piper \
+    && git -C /opt/piper checkout -q 2971426a55072f7d22fec416ca7800df8bd23207
+ENV PYTHONPATH=/opt/piper
+
 # piper's LibriTTS-R generator (many speakers, for variety)
 RUN mkdir -p /opt/piper/models && wget -q -O /opt/piper/models/en_US-libritts_r-medium.pt \
         https://github.com/rhasspy/piper-sample-generator/releases/download/v2.0.0/en_US-libritts_r-medium.pt

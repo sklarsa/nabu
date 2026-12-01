@@ -1,0 +1,44 @@
+# odysseus server stack. Radiance (the LLM) runs separately on this host.
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+  restart: unless-stopped
+
+services:
+  speech:
+    <<: *hardening
+    image: ghcr.io/speaches-ai/speaches@sha256:21e3df06d842fb7802ab470dd77c25f0e8c0d22950e8d8c6ae886e851af53ef8
+    volumes: [hf-cache:/home/ubuntu/.cache/huggingface]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      retries: 30
+
+  # Pulls the configured models into the cache before the bot starts (no-op when present).
+  speech-init:
+    image: curlimages/curl:8.11.1
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on: {speech: {condition: service_healthy}}
+    command: >
+      sh -c 'for m in Systran/faster-whisper-small speaches-ai/Kokoro-82M-v1.0-ONNX;
+             do curl -fsS -X POST http://speech:8000/v1/models/$$m || exit 1; echo; done'
+
+  search:
+    <<: *hardening
+    user: "977:977"
+    image: searxng/searxng@sha256:d33fb80abb0cfc1fcb131d2d6eb85f9de0db11c6b0c37b173f2131611cc5566e
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?set it in server/.env}
+    volumes: [./searxng/settings.yml:/etc/searxng/settings.yml:ro]
+    tmpfs: ["/tmp", "/var/cache/searxng:uid=977,gid=977"]
+
+  egress:
+    <<: *hardening
+    build: egress
+
+volumes:
+  hf-cache:

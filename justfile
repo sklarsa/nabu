@@ -7,13 +7,15 @@ default:
 flash:
     . scripts/env.sh && cargo run --release
 
-# Stub server: echoes each turn (--save DIR keeps WAVs, --reply FILE.wav plays a fixed reply)
-serve *args:
-    python3 server/stub.py {{args}}
+# Server stack (docs/api.md): speaches, SearXNG, egress proxy, the bot. Needs server/.env.
+up:
+    docker compose -f server/compose.yml up -d --build
 
-# Stub server tests
-test-server:
-    cd server && python3 -m unittest test_stub
+down:
+    docker compose -f server/compose.yml down
+
+logs *args:
+    docker compose -f server/compose.yml logs -f {{args}}
 
 # Host tests for src/lib.rs
 test *args:

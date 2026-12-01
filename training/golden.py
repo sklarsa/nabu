@@ -20,7 +20,7 @@ from scipy.signal import resample_poly
 
 DATA = Path("tests/data")
 PIPER_MODEL = "/opt/piper/models/en_US-libritts_r-medium.pt"
-PHRASE = "Odysseus, what's the weather?"
+PHRASE = "Okay Nabu. Odysseus, what's the weather?"
 SCALE = 0.0390625  # pymicro-features' float = uint16 * SCALE, exactly (5/128)
 
 

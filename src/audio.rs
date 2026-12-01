@@ -1,7 +1,6 @@
 //! Sample formats: INMP441 I2S frames in, the API's s16le mono, and stereo frames for the amp.
 
 pub const RATE: u32 = 16_000;
-pub const MAX_TURN_SAMPLES: u32 = 30 * RATE;
 
 /// Mic I2S frames (8 bytes: left then right 32-bit LE slot word) to s16le mono: the top 16 bits
 /// of the left word. `frames.len()` must be a multiple of 8. Returns bytes written.
@@ -45,53 +44,6 @@ impl Carry {
             self.held = Some(scratch[n]);
         }
         &scratch[..n]
-    }
-}
-
-/// Audio kept from just before speech starts, sent at the head of a wake-word turn.
-pub const PRE_ROLL: usize = 300 * RATE as usize / 1000 * 2;
-
-/// Ring of the newest `N` bytes of s16le audio.
-pub struct PreRoll<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-    at: usize,
-}
-
-impl<const N: usize> Default for PreRoll<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const N: usize> PreRoll<N> {
-    pub const fn new() -> Self {
-        PreRoll { buf: [0; N], len: 0, at: 0 }
-    }
-
-    pub fn push(&mut self, data: &[u8]) {
-        for &b in data {
-            self.buf[self.at] = b;
-            self.at = (self.at + 1) % N;
-            self.len = (self.len + 1).min(N);
-        }
-    }
-
-    /// Hands over the kept audio, oldest first (in up to two pieces), and empties the ring.
-    pub fn take(&mut self, mut f: impl FnMut(&[u8])) {
-        let start = (self.at + N - self.len) % N;
-        if start + self.len <= N {
-            f(&self.buf[start..start + self.len]);
-        } else {
-            f(&self.buf[start..]);
-            f(&self.buf[..self.at]);
-        }
-        self.clear();
-    }
-
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.at = 0;
     }
 }
 
@@ -155,49 +107,6 @@ mod tests {
         assert_eq!(c.push(&[3, 0, 4], &mut scratch), &[3, 0]);
         let mut scratch = [0u8; 8];
         assert_eq!(c.push(&[0], &mut scratch), &[4, 0]);
-    }
-
-    #[test]
-    fn max_turn_is_30s() {
-        assert_eq!(MAX_TURN_SAMPLES, 480_000);
-    }
-
-    fn take_all<const N: usize>(p: &mut PreRoll<N>) -> Vec<u8> {
-        let mut v = Vec::new();
-        p.take(|s| v.extend_from_slice(s));
-        v
-    }
-
-    #[test]
-    fn preroll_keeps_newest() {
-        let mut p = PreRoll::<4>::new();
-        p.push(&[1, 2]);
-        p.push(&[3, 4, 5, 6]);
-        assert_eq!(take_all(&mut p), [3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn preroll_wraps_in_order() {
-        let mut p = PreRoll::<4>::new();
-        p.push(&[1, 2, 3]);
-        p.push(&[4, 5]);
-        assert_eq!(take_all(&mut p), [2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn preroll_take_empties() {
-        let mut p = PreRoll::<4>::new();
-        p.push(&[1, 2]);
-        assert_eq!(take_all(&mut p), [1, 2]);
-        assert_eq!(take_all(&mut p), [] as [u8; 0]);
-        p.push(&[7, 8]);
-        p.clear();
-        assert_eq!(take_all(&mut p), [] as [u8; 0]);
-    }
-
-    #[test]
-    fn preroll_is_300_ms() {
-        assert_eq!(PRE_ROLL, 300 * RATE as usize / 1000 * 2);
     }
 
     #[test]

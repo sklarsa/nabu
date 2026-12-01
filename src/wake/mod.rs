@@ -1,4 +1,4 @@
-//! Wake word and speech detection on the device (design: docs/superpowers/specs/2026-12-01-wake-word-design.md).
+//! Wake word detection on the device (design: docs/superpowers/specs/2026-12-01-wake-word-design.md).
 
 pub mod frontend;
 mod frontend_tables;
@@ -7,6 +7,8 @@ pub mod listen;
 pub mod model;
 
 /// microWakeWord's pretrained speech detector (Apache-2.0, esphome/micro-wake-word-models).
+/// Not used by the firmware (the server finds speech); kept as an interpreter test model.
+#[cfg(test)]
 pub mod vad {
     use super::model::*;
     static WEIGHTS: &[u8] = include_bytes!("../../models/vad/vad.bin");

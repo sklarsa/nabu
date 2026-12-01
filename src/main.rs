@@ -8,9 +8,9 @@
 
 use core::cell::RefCell;
 use core::net::SocketAddrV4;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
+use embassy_futures::join::join;
 use embassy_net::{Runner, Stack, StackResources, tcp::TcpSocket};
 use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_sync::pipe::Pipe;
@@ -35,14 +35,12 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use log::{error, info, warn};
-use odysseus::audio::{
-    CHIME_BYTES, Carry, MAX_TURN_SAMPLES, PRE_ROLL, PreRoll, RATE, mic_frames_to_pcm, pcm_to_stereo,
-};
-use odysseus::http::{HttpError, LAST_CHUNK, Response, chunk_header, request_head};
+use odysseus::audio::{CHIME_BYTES, Carry, RATE, mic_frames_to_pcm, pcm_to_stereo};
 use odysseus::state::{Event, Machine, State};
-use odysseus::wake::listen::{Heard, Listener};
+use odysseus::wake::listen::Listener;
 use odysseus::wake::model::Interp;
-use odysseus::wake::{vad, word};
+use odysseus::wake::word;
+use odysseus::ws::{Msg, Op, Parser, WsError, check_handshake, frame_header, handshake_request};
 use static_cell::ConstStaticCell;
 
 extern crate alloc;
@@ -51,9 +49,9 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 const SSID: &str = env!("WIFI_SSID");
 const PASSWORD: &str = env!("WIFI_PASSWORD");
-const SERVER: &str = env!("ODYSSEUS_SERVER"); // ip:port of the turn server
+const SERVER: &str = env!("ODYSSEUS_SERVER"); // ip:port of the session server
 
-/// Mic PCM (s16le mono) from the mic task to the turn task, only while capturing. 1 s.
+/// Mic PCM (s16le mono) from the mic task to the session task, only while capturing. 1 s.
 static MIC: Pipe<CriticalSectionRawMutex, 32_000> = Pipe::new();
 
 /// Stereo bytes queued before the amp starts: 100 ms of jitter buffer.
@@ -71,8 +69,6 @@ macro_rules! mk_static {
 static MACHINE: Mutex<CriticalSectionRawMutex, RefCell<Machine>> =
     Mutex::new(RefCell::new(Machine::new()));
 static LEDS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// The chime is playing: the listener is off and nothing is kept or sent.
-static CHIMING: AtomicBool = AtomicBool::new(false);
 
 /// Feeds an event to the state machine and wakes the LED task.
 fn send(e: Event) {
@@ -147,16 +143,12 @@ async fn main(spawner: Spawner) -> ! {
         Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up))
     );
     static WORD_ARENA: ConstStaticCell<[u8; word::ARENA]> = ConstStaticCell::new([0; word::ARENA]);
-    static VAD_ARENA: ConstStaticCell<[u8; vad::ARENA]> = ConstStaticCell::new([0; vad::ARENA]);
-    let listener = Listener::new(
-        Interp::new(&word::MODEL, WORD_ARENA.take()),
-        Interp::new(&vad::MODEL, VAD_ARENA.take()),
-    );
+    let listener = Listener::new(Interp::new(&word::MODEL, WORD_ARENA.take()));
     info!("wake word: {}", word::WAKE_WORD);
-    spawner.spawn(mic_task(mic, mic_buf, button, listener).unwrap());
+    spawner.spawn(mic_task(mic, mic_buf, listener).unwrap());
     let server: SocketAddrV4 = SERVER.parse().expect("ODYSSEUS_SERVER must be ip:port");
     spawner.spawn(
-        turn_task(Turn {
+        session_task(Session {
             stack,
             server,
             button,
@@ -181,20 +173,13 @@ fn i2s_config(format: DataFormat) -> TdmConfig {
         .with_channels(Channels::STEREO)
 }
 
-/// Keeps the mic DMA drained and runs the listener (wake word, then the request's start and
-/// end) on every sample. PCM goes into MIC only while capturing: Recording (the Recording LED
-/// is lit) and, for a BOOT turn, BOOT still down. While Waiting it goes to the pre-roll, which
-/// heads the upload when speech starts. A DMA stream that overflows stops for good (Wi-Fi
-/// start-up can hold the CPU longer than the buffer lasts), so a stopped transfer is restarted.
+/// Keeps the mic DMA drained and runs the wake-word listener on every sample. PCM goes into
+/// MIC only while capturing (Listening: the Recording LED is lit and no reply is playing). A
+/// DMA stream that overflows stops for good (Wi-Fi start-up can hold the CPU longer than the
+/// buffer lasts), so a stopped transfer is restarted.
 #[embassy_executor::task]
-async fn mic_task(
-    mut rx: I2sRx<'static, Blocking>,
-    mut buf: DmaRxStreamBuf,
-    button: &'static Input<'static>,
-    mut listener: Listener,
-) {
+async fn mic_task(mut rx: I2sRx<'static, Blocking>, mut buf: DmaRxStreamBuf, mut listener: Listener) {
     let (mut frames, mut pcm) = ([0u8; 1024], [0u8; 256]);
-    let mut preroll = PreRoll::<PRE_ROLL>::new();
     let (mut worst, mut busy, mut since) = (0u64, 0u64, Instant::now());
     loop {
         let mut t = rx.read(buf).map_err(|e| e.0).unwrap();
@@ -205,21 +190,21 @@ async fn mic_task(
                 let got = t.pop(&mut frames[..want]);
                 let n = mic_frames_to_pcm(&frames[..got], &mut pcm);
                 let start = Instant::now();
-                listen(&mut listener, &mut preroll, &pcm[..n]);
+                let (mode, capture) = MACHINE.lock(|m| {
+                    let m = m.borrow();
+                    (m.mode(), m.capturing())
+                });
+                let heard = pcm[..n]
+                    .chunks_exact(2)
+                    .fold(false, |h, c| listener.push(mode, i16::from_le_bytes([c[0], c[1]])) | h);
+                if heard {
+                    info!("wake: heard {}", word::WAKE_WORD);
+                    send(Event::Woke); // Opening: the session task picks it up from the machine
+                }
                 let us = start.elapsed().as_micros();
                 (worst, busy) = (worst.max(us), busy + us);
-                let (capture, waiting) = MACHINE.lock(|m| {
-                    let m = m.borrow();
-                    (capturing(&m, button), m.state == State::Waiting && !CHIMING.load(Ordering::Relaxed))
-                });
-                if capture {
-                    if !to_mic(&pcm[..n]) {
-                        warn!("mic: pipe full, dropped audio");
-                    }
-                } else if waiting {
-                    preroll.push(&pcm[..n]);
-                } else {
-                    preroll.clear();
+                if capture && !to_mic(&pcm[..n]) {
+                    warn!("mic: pipe full, dropped audio");
                 }
             }
             let elapsed = since.elapsed().as_micros();
@@ -235,34 +220,7 @@ async fn mic_task(
     }
 }
 
-/// Runs one chunk of PCM through the listener in the machine's current mode and acts on what
-/// it hears.
-fn listen(l: &mut Listener, preroll: &mut PreRoll<PRE_ROLL>, pcm: &[u8]) {
-    let mode = MACHINE.lock(|m| m.borrow().mode(CHIMING.load(Ordering::Relaxed)));
-    for s in pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])) {
-        match l.push(mode, s) {
-            Some(Heard::Word) => {
-                info!("wake: heard {}", word::WAKE_WORD);
-                MIC.clear();
-                send(Event::Woke); // Waiting: the turn task picks it up from the machine
-            }
-            Some(Heard::SpeechStart) => {
-                preroll.take(|b| {
-                    to_mic(b);
-                });
-                send(Event::SpeechStarted);
-            }
-            Some(Heard::SpeechEnd) => send(Event::SpeechEnded),
-            Some(Heard::Timeout) => {
-                info!("wake: no request, listening again");
-                send(Event::WaitTimedOut);
-            }
-            None => {}
-        }
-    }
-}
-
-/// Queues all of `b` for the upload if it fits. A write stops at the pipe's wrap point, so it
+/// Queues all of `b` for the server if it fits. A write stops at the pipe's wrap point, so it
 /// takes as many as needed. False if bytes were dropped (the pipe really is full).
 fn to_mic(mut b: &[u8]) -> bool {
     while !b.is_empty() {
@@ -274,25 +232,27 @@ fn to_mic(mut b: &[u8]) -> bool {
     true
 }
 
-/// Audio may go to the server: Recording, and for a BOOT turn only while BOOT is down.
-fn capturing(m: &Machine, button: &Input<'static>) -> bool {
-    m.capturing() && (m.woke || button.is_low())
+fn state() -> State {
+    MACHINE.lock(|m| m.borrow().state)
 }
 
-/// False once Wi-Fi dropped mid-turn: the turn must end now, whatever the link does next.
-fn in_turn() -> bool {
-    MACHINE.lock(|m| m.borrow().in_turn())
-}
-
-/// Writes all of `data`, giving up after 5 s (a stalled link must not hold the turn).
-async fn put(sock: &mut TcpSocket<'_>, data: &[u8]) -> Result<(), TurnError> {
+/// Writes all of `data`, giving up after 5 s (a stalled link must not hold the session).
+async fn put(sock: &mut TcpSocket<'_>, data: &[u8]) -> Result<(), SessionError> {
     match with_timeout(Duration::from_secs(5), sock.write_all(data)).await {
         Ok(r) => Ok(r?),
-        Err(_) => Err(TurnError::Timeout),
+        Err(_) => Err(SessionError::Timeout),
     }
 }
 
-struct Turn {
+/// One WebSocket frame from the device (masked with a zero key: see ws.rs).
+async fn put_frame(sock: &mut TcpSocket<'_>, op: Op, payload: &[u8]) -> Result<(), SessionError> {
+    let mut h = [0u8; 14];
+    let n = frame_header(op, payload.len(), &mut h);
+    put(sock, &h[..n]).await?;
+    put(sock, payload).await
+}
+
+struct Session {
     stack: Stack<'static>,
     server: SocketAddrV4,
     button: &'static Input<'static>,
@@ -305,80 +265,59 @@ struct Turn {
 
 #[derive(Debug)]
 #[allow(dead_code)] // fields are read through Debug, in the log
-enum TurnError {
+enum SessionError {
     Connect,
     Net,
-    /// Wi-Fi dropped mid-turn.
+    /// Wi-Fi dropped.
     Aborted,
+    /// Nothing from the server for 10 s, or a write stalled.
     Timeout,
-    Http(HttpError),
+    Ws(WsError),
 }
 
-impl From<embassy_net::tcp::Error> for TurnError {
+impl From<embassy_net::tcp::Error> for SessionError {
     fn from(_: embassy_net::tcp::Error) -> Self {
-        TurnError::Net
+        SessionError::Net
+    }
+}
+
+impl From<WsError> for SessionError {
+    fn from(e: WsError) -> Self {
+        SessionError::Ws(e)
     }
 }
 
 #[embassy_executor::task]
-async fn turn_task(mut turn: Turn) {
+async fn session_task(mut s: Session) {
     loop {
-        let woke = wait_trigger(turn.button).await;
-        if woke {
-            turn.play_chime().await;
-            if !wait_for_speech().await {
-                continue; // nothing said (or Wi-Fi dropped): nothing was sent
-            }
-        } else {
-            if MACHINE.lock(|m| m.borrow().state) != State::Ready {
-                wait_button(turn.button, false).await; // busy or offline: ignore the press
-                continue;
-            }
-            send(Event::Pressed);
-        }
-        let r = turn.run(woke).await;
-        match r {
-            Ok(()) => send(Event::ReplyDone),
-            Err(TurnError::Connect) => {
-                warn!("turn: can't reach {SERVER}");
-                send(Event::ConnectFailed)
-            }
+        wait_trigger(s.button).await;
+        match s.run().await {
+            Ok(()) => send(Event::Closed),
             Err(e) => {
-                warn!("turn failed: {e:?}");
-                send(Event::TurnFailed)
+                warn!("session failed: {e:?}");
+                send(Event::Failed)
             }
         }
-        if !woke {
-            wait_button(turn.button, false).await;
-        }
+        info!("session over");
+        wait_button(s.button, false).await;
     }
 }
 
-/// The next turn's start: true for the wake word (the machine is Waiting: only `Woke` from
-/// Ready gets there), false for BOOT held 20 ms.
-async fn wait_trigger(b: &Input<'static>) -> bool {
-    let mut stable = 0;
+/// Returns once a session is to start: the wake word (the mic task moved the machine to
+/// Opening) or BOOT held 20 ms while Ready.
+async fn wait_trigger(b: &Input<'static>) {
+    let mut held = 0;
     loop {
-        if MACHINE.lock(|m| m.borrow().state) == State::Waiting {
-            return true;
+        match state() {
+            State::Opening => return,
+            State::Ready if held >= 4 => {
+                send(Event::Pressed);
+                return;
+            }
+            _ => {}
         }
-        stable = if b.is_low() { stable + 1 } else { 0 };
-        if stable >= 4 {
-            return false;
-        }
+        held = if b.is_low() { held + 1 } else { 0 };
         Timer::after_millis(5).await;
-    }
-}
-
-/// After the chime: true once the request starts (Recording), false if the machine leaves
-/// Waiting any other way (5 s of nothing, Wi-Fi down).
-async fn wait_for_speech() -> bool {
-    loop {
-        match MACHINE.lock(|m| m.borrow().state) {
-            State::Recording => return true,
-            State::Waiting => Timer::after_millis(10).await,
-            _ => return false,
-        }
     }
 }
 
@@ -391,132 +330,169 @@ async fn wait_button(b: &Input<'static>, down: bool) {
     }
 }
 
-impl Turn {
-    /// The wake chime, with the listener off and capture blocked while it sounds.
-    async fn play_chime(&mut self) {
-        CHIMING.store(true, Ordering::Relaxed);
-        let mut buf = [0u8; CHIME_BYTES];
-        let n = odysseus::audio::chime(&mut buf);
-        let mut player = Player::new(self.amp.take().unwrap(), self.amp_buf.take().unwrap());
-        player.play(&buf[..n]).await;
-        let (amp, amp_buf) = player.drain().await;
-        (self.amp, self.amp_buf) = (Some(amp), Some(amp_buf));
-        CHIMING.store(false, Ordering::Relaxed);
+/// The wake chime. The machine is Opening, so the listener is off and nothing is captured.
+async fn play_chime(amp: I2sTx<'static, Blocking>, buf: DmaTxStreamBuf) -> (I2sTx<'static, Blocking>, DmaTxStreamBuf) {
+    let mut pcm = [0u8; CHIME_BYTES];
+    let n = odysseus::audio::chime(&mut pcm);
+    let mut player = Player::new(amp, buf);
+    player.play(&pcm[..n]).await;
+    player.drain().await
+}
+
+/// Connects and upgrades. Returns how many bytes after the handshake reply are already in
+/// `buf` (the start of the server's first frames).
+async fn open(sock: &mut TcpSocket<'_>, server: SocketAddrV4, buf: &mut [u8]) -> Result<(usize, usize), SessionError> {
+    let ep = (*server.ip(), server.port());
+    match with_timeout(Duration::from_secs(3), sock.connect(ep)).await {
+        Ok(Ok(())) => {}
+        _ => return Err(SessionError::Connect),
     }
-
-    /// One turn. `woke`: started by the wake word, so the pre-roll is already in MIC and the
-    /// upload ends when the listener hears the request end; otherwise it ends at BOOT's release.
-    async fn run(&mut self, woke: bool) -> Result<(), TurnError> {
-        let mut sock = TcpSocket::new(self.stack, &mut self.rx[..], &mut self.tx[..]);
-        sock.set_timeout(Some(Duration::from_secs(35))); // backstop; the read timeouts below are tighter
-        if !woke {
-            MIC.clear();
-        }
-        let ep = (*self.server.ip(), self.server.port());
-        match with_timeout(Duration::from_secs(3), sock.connect(ep)).await {
-            Ok(Ok(())) => {}
-            _ => return Err(TurnError::Connect),
-        }
-
-        // Upload until the request ends (BOOT released / speech over), up to 30 s.
-        let mut head = [0u8; 256];
-        let n = request_head(SERVER, &mut head);
-        put(&mut sock, &head[..n]).await?;
-        let (mut pcm, mut samples, mut released) = ([0u8; 2048], 0u32, 0u32);
-        loop {
-            released = if self.button.is_high() { released + 1 } else { 0 };
-            // Some(event to send); Some(None) when the mic task already ended it (SpeechEnded)
-            let end = if samples >= MAX_TURN_SAMPLES {
-                Some(Some(Event::CapReached))
-            } else if woke {
-                (MACHINE.lock(|m| m.borrow().state) != State::Recording).then_some(None)
-            } else if released >= 4 {
-                Some(Some(Event::Released))
-            } else {
-                None
-            };
-            if !in_turn() {
-                return Err(TurnError::Aborted);
-            }
-            // after the flag drops, take what is left in the pipe without waiting
-            let n = match end {
-                None => with_timeout(Duration::from_millis(5), MIC.read(&mut pcm)).await.unwrap_or(0),
-                Some(_) => MIC.try_read(&mut pcm).unwrap_or(0),
-            };
-            if n > 0 {
-                let mut ch = [0u8; 10];
-                let h = chunk_header(n, &mut ch);
-                put(&mut sock, &ch[..h]).await?;
-                put(&mut sock, &pcm[..n]).await?;
-                put(&mut sock, b"\r\n").await?;
-                samples += n as u32 / 2;
-            }
-            if let (Some(e), 0) = (end, n) {
-                put(&mut sock, LAST_CHUNK).await?;
-                if let Some(e) = e {
-                    send(e);
-                }
-                break;
-            }
-        }
-        info!("turn: sent {} ms", samples * 1000 / RATE);
-
-        // Reply: parse, convert to stereo, play.
-        let mut resp = Response::new();
-        let (mut net, mut body, mut joined, mut stereo) =
-            ([0u8; 1024], [0u8; 1024], [0u8; 1025], [0u8; 2048]);
-        let mut carry = Carry::default();
-        let mut player = Player::new(self.amp.take().unwrap(), self.amp_buf.take().unwrap());
-        // 30 s for the first audio byte, then 5 s per stall; read in 1 s slices to notice a Wi-Fi drop
-        let mut deadline = Instant::now() + Duration::from_secs(30);
-        let result = 'reply: loop {
-            if resp.done() {
-                break Ok(());
-            }
-            if !in_turn() {
-                break Err(TurnError::Aborted);
-            }
-            let got = match with_timeout(Duration::from_secs(1), sock.read(&mut net)).await {
-                Err(_) if Instant::now() >= deadline => break Err(TurnError::Timeout),
-                Err(_) => continue,
-                Ok(Err(e)) => break Err(e.into()),
-                Ok(Ok(0)) => match resp.finish_eof() {
-                    Ok(()) => break Ok(()),
-                    Err(e) => break Err(TurnError::Http(e)),
-                },
-                Ok(Ok(n)) => n,
-            };
-            let mut input = &net[..got];
-            while !input.is_empty() {
-                let f = match resp.feed(input, &mut body) {
-                    Ok(f) => f,
-                    Err(e) => break 'reply Err(TurnError::Http(e)),
-                };
-                input = &input[f.consumed..];
-                if f.produced > 0 {
-                    deadline = Instant::now() + Duration::from_secs(5);
-                }
-                let whole = carry.push(&body[..f.produced], &mut joined);
-                let n = pcm_to_stereo(whole, &mut stereo);
-                player.play(&stereo[..n]).await;
-                if f.consumed == 0 && f.produced == 0 {
-                    break;
-                }
-            }
+    let mut req = [0u8; 256];
+    let n = handshake_request(SERVER, "/session", &mut req);
+    put(sock, &req[..n]).await?;
+    let mut have = 0;
+    loop {
+        let got = match with_timeout(Duration::from_secs(3), sock.read(&mut buf[have..])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(SessionError::Connect),
+            Ok(Ok(n)) => n,
         };
-        drop(sock); // frees the borrow of rx/tx (and aborts the connection)
-        let r = self.finish(player, result).await;
-        info!("turn: reply done ({r:?})");
-        r
+        have += got;
+        if let Some(head) = check_handshake(&buf[..have])? {
+            return Ok((head, have));
+        }
+        if have == buf.len() {
+            return Err(SessionError::Ws(WsError::Handshake));
+        }
     }
+}
 
-    /// Plays out what is queued, stops the amp, and hands its parts back.
-    async fn finish(&mut self, player: Player, r: Result<(), TurnError>) -> Result<(), TurnError> {
+impl Session {
+    /// One conversation: chime and connect together, then stream the mic while Listening and
+    /// play what comes back, until the server closes, BOOT is pressed, or something fails.
+    async fn run(&mut self) -> Result<(), SessionError> {
+        let mut sock = TcpSocket::new(self.stack, &mut self.rx[..], &mut self.tx[..]);
+        sock.set_timeout(Some(Duration::from_secs(15))); // backstop; the 10 s silence check is tighter
+        let mut net = [0u8; 1024];
+        let ((amp, amp_buf), opened) =
+            join(play_chime(self.amp.take().unwrap(), self.amp_buf.take().unwrap()), open(&mut sock, self.server, &mut net)).await;
+        let mut player = Player::new(amp, amp_buf);
+        let result = match opened {
+            Ok((head, have)) => {
+                MIC.clear();
+                send(Event::Opened);
+                info!("session open");
+                converse(&mut sock, &mut player, self.button, &mut net, head, have).await
+            }
+            Err(e) => Err(e),
+        };
+        if result.is_ok() {
+            let _ = put_frame(&mut sock, Op::Close, &[]).await;
+            let _ = with_timeout(Duration::from_millis(500), sock.flush()).await;
+        }
+        drop(sock); // frees the borrow of rx/tx (and aborts the connection if still open)
         let (amp, buf) = player.drain().await;
-        self.amp = Some(amp);
-        self.amp_buf = Some(buf);
-        r
+        (self.amp, self.amp_buf) = (Some(amp), Some(buf));
+        result
     }
+}
+
+/// The open session. `net[head..have]` holds bytes read after the handshake.
+async fn converse(
+    sock: &mut TcpSocket<'_>,
+    player: &mut Player,
+    button: &Input<'static>,
+    net: &mut [u8; 1024],
+    head: usize,
+    have: usize,
+) -> Result<(), SessionError> {
+    let mut parser = Parser::new();
+    let mut carry = Carry::default();
+    let (mut pcm, mut joined, mut stereo) = ([0u8; 2048], [0u8; 1025], [0u8; 2048]);
+    // what the parser saw, acted on after each feed (it borrows the bytes it hands over)
+    let (mut pending_listen, mut closed, mut pong) = (false, false, None::<([u8; 125], usize)>);
+    let (mut last_rx, mut last_ping) = (Instant::now(), Instant::now());
+    // the press that opened the session must be released before BOOT can close it
+    let (mut armed, mut held) = (button.is_high(), 0);
+    let mut first = Some((head, have));
+    loop {
+        if !MACHINE.lock(|m| m.borrow().in_session()) {
+            return Err(SessionError::Aborted);
+        }
+        armed |= button.is_high();
+        held = if armed && button.is_low() { held + 1 } else { 0 };
+        if held >= 2 {
+            info!("session: closed by BOOT");
+            return Ok(());
+        }
+        if state() == State::Listening {
+            if let Ok(n @ 1..) = MIC.try_read(&mut pcm) {
+                put_frame(sock, Op::Binary, &pcm[..n]).await?;
+            }
+        }
+        if last_ping.elapsed() >= Duration::from_secs(5) {
+            put_frame(sock, Op::Ping, &[]).await?;
+            last_ping = Instant::now();
+        }
+        if last_rx.elapsed() >= Duration::from_secs(10) {
+            return Err(SessionError::Timeout);
+        }
+        let (start, got) = match first.take() {
+            Some(f) => f,
+            None => match with_timeout(Duration::from_millis(10), sock.read(&mut net[..])).await {
+                Err(_) => continue,
+                Ok(Err(e)) => return Err(e.into()),
+                Ok(Ok(0)) => return Ok(()), // server hung up without a close frame
+                Ok(Ok(n)) => (0, n),
+            },
+        };
+        last_rx = Instant::now();
+        let mut audio = [0u8; 1024];
+        let mut audio_len = 0;
+        parser.feed(&net[start..got], |m| match m {
+            Msg::Binary(d) => {
+                audio[audio_len..audio_len + d.len()].copy_from_slice(d);
+                audio_len += d.len();
+            }
+            Msg::Text(t) => match event_type(t) {
+                Some(b"listening") => pending_listen = true,
+                Some(b"thinking") => send(Event::ServerThinking),
+                Some(b"speaking") => send(Event::ServerSpeaking),
+                _ => warn!("session: unknown event"),
+            },
+            Msg::Ping(d) => {
+                let mut p = [0u8; 125];
+                p[..d.len()].copy_from_slice(d);
+                pong = Some((p, d.len()));
+            }
+            Msg::Close => closed = true,
+        })?;
+        if audio_len > 0 {
+            let whole = carry.push(&audio[..audio_len], &mut joined);
+            let n = pcm_to_stereo(whole, &mut stereo);
+            player.play(&stereo[..n]).await;
+        }
+        if let Some((p, n)) = pong.take() {
+            put_frame(sock, Op::Pong, &p[..n]).await?;
+        }
+        if pending_listen {
+            // the user's turn starts once the reply has finished playing
+            pending_listen = false;
+            player.finish().await;
+            MIC.clear();
+            send(Event::ServerListening);
+        }
+        if closed {
+            return Ok(());
+        }
+    }
+}
+
+/// The `type` of a server event: `{"type":"listening"}` → `listening`.
+fn event_type(t: &[u8]) -> Option<&[u8]> {
+    let key = b"\"type\":\"";
+    let at = t.windows(key.len()).position(|w| w == key)? + key.len();
+    let len = t[at..].iter().position(|&b| b == b'"')?;
+    Some(&t[at..at + len])
 }
 
 /// Amp playback: queues PREFILL bytes before starting the DMA, restarts after an underrun.
@@ -533,7 +509,7 @@ impl Player {
 
     async fn play(&mut self, mut data: &[u8]) {
         if !data.is_empty() && self.running.is_none() && self.queued == 0 {
-            send(Event::FirstReplyByte);
+            send(Event::ServerSpeaking); // reply audio can beat the "speaking" event
         }
         while !data.is_empty() {
             if let Some(t) = &mut self.running {
@@ -559,6 +535,13 @@ impl Player {
                 }
             }
         }
+    }
+
+    /// Plays out what is queued and goes idle, keeping the amp for the next reply.
+    async fn finish(&mut self) {
+        let done = core::mem::replace(self, Player { idle: None, running: None, queued: 0 });
+        let (amp, buf) = done.drain().await;
+        *self = Player::new(amp, buf);
     }
 
     fn start(&mut self) {

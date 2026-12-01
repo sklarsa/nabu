@@ -70,49 +70,6 @@ impl Detector {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Edge {
-    Start,
-    End,
-}
-
-/// Speech: Start when the windowed mean goes above `cutoff`; End after `hangover` steps in a
-/// row with it at or below.
-pub struct Speech {
-    cutoff: f32,
-    win: Window,
-    hangover: usize,
-    speaking: bool,
-    quiet: usize,
-}
-
-impl Speech {
-    pub fn new(cutoff: f32, window: usize, hangover: usize) -> Self {
-        Speech { cutoff, win: Window::new(window), hangover, speaking: false, quiet: 0 }
-    }
-
-    pub fn reset(&mut self) {
-        self.win.clear();
-        self.speaking = false;
-        self.quiet = 0;
-    }
-
-    pub fn push(&mut self, p: u8) -> Option<Edge> {
-        let above = self.win.push(p, self.cutoff);
-        if !self.speaking {
-            self.speaking = above;
-            self.quiet = 0;
-            return above.then_some(Edge::Start);
-        }
-        self.quiet = if above { 0 } else { self.quiet + 1 };
-        if self.quiet >= self.hangover {
-            self.speaking = false;
-            return Some(Edge::End);
-        }
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,24 +104,5 @@ mod tests {
         assert_eq!(feed(&mut d, 255, 25).iter().position(|&f| f), Some(24));
         d.reset();
         assert_eq!(feed(&mut d, 255, 25).iter().position(|&f| f), Some(24));
-    }
-
-    #[test]
-    fn speech_start_then_end_after_hangover() {
-        let mut s = Speech::new(0.5, 5, 10);
-        let start: Vec<_> = (0..5).map(|_| s.push(255)).collect();
-        assert_eq!(start, [None, None, None, None, Some(Edge::Start)]);
-        assert!((0..20).all(|_| s.push(255).is_none()));
-        // mean falls to <= cutoff on the 3rd zero; End after 10 such steps
-        let end: Vec<_> = (0..12).map(|_| s.push(0)).collect();
-        assert_eq!(end.iter().position(|e| e.is_some()), Some(11));
-        assert_eq!(end[11], Some(Edge::End));
-    }
-
-    #[test]
-    fn speech_blip_shorter_than_window_ignored() {
-        let mut s = Speech::new(0.5, 5, 10);
-        assert!(s.push(255).is_none() && s.push(255).is_none());
-        assert!((0..20).all(|_| s.push(0).is_none()));
     }
 }

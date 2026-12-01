@@ -32,3 +32,9 @@ RUN cd /tmp && pip download --no-cache-dir --no-binary :all: --no-deps pymicro-f
     && rm pymicro_features-2.0.2.tar.gz
 
 ENV NUMBA_CACHE_DIR=/tmp/numba MPLCONFIGDIR=/tmp/mpl
+
+# TFLite-Micro source at the commit the pinned tflite-micro wheel was built from: its headers
+# generate the int8 LOGISTIC/QUANTIZE lookup tables (training/lut.cc) exactly.
+RUN git init -q /opt/tflm && cd /opt/tflm \
+    && git fetch -q --depth 1 https://github.com/tensorflow/tflite-micro 57bd10c0305c00b8d2a7df3d6c84bb6bf5fd5703 \
+    && git checkout -q FETCH_HEAD

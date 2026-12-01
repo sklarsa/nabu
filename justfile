@@ -39,4 +39,5 @@ golden:
         $L/fft.cc $L/fft_util.cc $L/filterbank.cc $L/filterbank_util.cc $L/frontend.cc $L/frontend_util.cc \
         $L/log_lut.cc $L/log_scale.cc $L/log_scale_util.cc $L/noise_reduction.cc $L/noise_reduction_util.cc \
         $L/pcan_gain_control.cc $L/pcan_gain_control_util.cc $L/window.cc $L/window_util.cc \
-        && /tmp/frontend_dump > src/wake/frontend_tables.rs && python3 training/golden.py frontend'
+        && /tmp/frontend_dump > src/wake/frontend_tables.rs && python3 training/golden.py frontend \
+        && for m in vad okay_nabu; do python3 training/export_model.py models/$m/$m.tflite models/$m/$m.json models/$m $m && python3 training/golden.py model $m; done'

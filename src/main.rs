@@ -31,7 +31,7 @@ use esp_hal::{
     timer::timg::TimerGroup,
 };
 use esp_radio::wifi::{
-    AuthenticationMethodConfig, Config, ControllerConfig, Interface, WifiController,
+    AuthenticationMethodConfig, Config, ControllerConfig, Interface, PowerSaveMode, WifiController,
     sta::StationConfig,
 };
 use log::{error, info, warn};
@@ -54,8 +54,9 @@ const SERVER: &str = env!("ODYSSEUS_SERVER"); // ip:port of the session server
 /// Mic PCM (s16le mono) from the mic task to the session task, only while capturing. 1 s.
 static MIC: Pipe<CriticalSectionRawMutex, 32_000> = Pipe::new();
 
-/// Stereo bytes queued before the amp starts: 100 ms of jitter buffer.
-const PREFILL: usize = RATE as usize / 10 * 4;
+/// Stereo bytes queued before the amp starts: 200 ms of jitter buffer (replies arrive at real
+/// time, so this is all the slack playback gets; the DMA buffer holds 256 ms).
+const PREFILL: usize = RATE as usize / 5 * 4;
 
 macro_rules! mk_static {
     ($t:ty,$val:expr) => {{
@@ -611,6 +612,10 @@ async fn connection(mut controller: WifiController<'static>) {
         match controller.connect_async().await {
             Ok(_) => {
                 info!("wifi connected");
+                // modem sleep delays incoming packets by up to a beacon interval: replies stutter
+                if let Err(e) = controller.set_power_saving(PowerSaveMode::None) {
+                    warn!("wifi: can't turn power saving off: {e:?}");
+                }
                 let gone = controller.wait_for_disconnect_async().await;
                 warn!("wifi disconnected: {gone:?}");
             }

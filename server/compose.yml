@@ -9,7 +9,7 @@ x-hardening: &hardening
 services:
   speech:
     <<: *hardening
-    image: ghcr.io/speaches-ai/speaches@sha256:21e3df06d842fb7802ab470dd77c25f0e8c0d22950e8d8c6ae886e851af53ef8
+    build: speech  # speaches + a clipping fix
     volumes: [hf-cache:/home/ubuntu/.cache/huggingface]
     tmpfs: ["/tmp:exec"]  # phonemizer (Kokoro) copies libespeak-ng.so to a temp dir and loads it
     healthcheck:

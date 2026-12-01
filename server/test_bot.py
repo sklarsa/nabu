@@ -4,7 +4,7 @@ import unittest
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
                                    InputAudioRawFrame, OutputAudioRawFrame, TextFrame)
 
-from bot import DeviceSerializer, event_for, load_config, setup_logging, system_prompt
+from bot import DeviceSerializer, encode_event, event_for, load_config, setup_logging, system_prompt
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from loguru import logger
@@ -23,6 +23,12 @@ class SerializerTest(unittest.IsolatedAsyncioTestCase):
         f = OutputAudioRawFrame(audio=b"\x07\x00", sample_rate=16000, num_channels=1)
         self.assertEqual(await DeviceSerializer().serialize(f), b"\x07\x00")
 
+    async def test_volume_scales_audio_out(self):
+        f = OutputAudioRawFrame(audio=(1000).to_bytes(2, "little", signed=True)
+                                + (-30000).to_bytes(2, "little", signed=True), sample_rate=16000, num_channels=1)
+        out = await DeviceSerializer(volume=0.5).serialize(f)
+        self.assertEqual(out, (500).to_bytes(2, "little", signed=True) + (-15000).to_bytes(2, "little", signed=True))
+
     async def test_other_frames_not_sent(self):
         self.assertIsNone(await DeviceSerializer().serialize(TextFrame("hi")))
 
@@ -33,6 +39,10 @@ class EventTest(unittest.TestCase):
 
     def test_bot_stopped_is_listening(self):
         self.assertEqual(event_for(BotStoppedSpeakingFrame()), {"type": "listening"})
+
+    def test_events_are_compact_json(self):
+        # the board matches `"type":"` byte for byte (docs/api.md)
+        self.assertEqual(encode_event({"type": "listening"}), '{"type":"listening"}')
 
     def test_others_none(self):
         self.assertIsNone(event_for(TextFrame("x")))

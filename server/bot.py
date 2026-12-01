@@ -10,6 +10,7 @@ import tomllib
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket
 from loguru import logger
@@ -62,10 +63,20 @@ def setup_logging(log_text: bool, sink=sys.stderr):
 
 
 class DeviceSerializer(FrameSerializer):
-    """Binary frames both ways are raw PCM; nothing else goes over the wire here."""
+    """Binary frames both ways are raw PCM; nothing else goes over the wire here. `volume`
+    scales reply audio (the speaker distorts near full scale)."""
+
+    def __init__(self, volume: float = 1.0):
+        super().__init__()
+        self.volume = volume
 
     async def serialize(self, frame: Frame):
-        return frame.audio if isinstance(frame, OutputAudioRawFrame) else None
+        if not isinstance(frame, OutputAudioRawFrame):
+            return None
+        if self.volume == 1.0:
+            return frame.audio
+        pcm = np.frombuffer(frame.audio, dtype="<i2").astype(np.float32) * self.volume
+        return np.clip(np.round(pcm), -32768, 32767).astype("<i2").tobytes()
 
     async def deserialize(self, data):
         if isinstance(data, bytes):
@@ -79,6 +90,10 @@ def event_for(frame: Frame) -> dict | None:
     if isinstance(frame, BotStoppedSpeakingFrame):
         return {"type": "listening"}
     return None
+
+
+def encode_event(event: dict) -> str:
+    return json.dumps(event, separators=(",", ":"))
 
 
 class Events(FrameProcessor):
@@ -98,14 +113,14 @@ class Events(FrameProcessor):
 async def run_session(ws: WebSocket, cfg: dict):
     async def send(event: dict):
         try:
-            await ws.send_text(json.dumps(event))
+            await ws.send_text(encode_event(event))
         except Exception:
             pass  # socket already gone; the pipeline is ending
 
     transport = FastAPIWebsocketTransport(ws, FastAPIWebsocketParams(
         audio_in_enabled=True, audio_out_enabled=True,
         audio_in_sample_rate=RATE, audio_out_sample_rate=RATE,
-        serializer=DeviceSerializer(), session_timeout=cfg["session_cap_secs"]))
+        serializer=DeviceSerializer(cfg["tts"].get("volume", 1.0)), session_timeout=cfg["session_cap_secs"]))
 
     stt = OpenAISTTService(api_key="none", base_url=cfg["stt"]["url"], model=cfg["stt"]["model"])
     L = cfg["llm"]

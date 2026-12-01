@@ -8,6 +8,7 @@
 
 use core::cell::RefCell;
 use core::net::SocketAddrV4;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_net::{Runner, Stack, StackResources, tcp::TcpSocket};
@@ -34,9 +35,15 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use log::{error, info, warn};
-use odysseus::audio::{Carry, MAX_TURN_SAMPLES, RATE, mic_frames_to_pcm, pcm_to_stereo};
+use odysseus::audio::{
+    CHIME_BYTES, Carry, MAX_TURN_SAMPLES, PRE_ROLL, PreRoll, RATE, mic_frames_to_pcm, pcm_to_stereo,
+};
 use odysseus::http::{HttpError, LAST_CHUNK, Response, chunk_header, request_head};
 use odysseus::state::{Event, Machine, State};
+use odysseus::wake::listen::{Heard, Listener};
+use odysseus::wake::model::Interp;
+use odysseus::wake::{vad, word};
+use static_cell::ConstStaticCell;
 
 extern crate alloc;
 
@@ -64,6 +71,10 @@ macro_rules! mk_static {
 static MACHINE: Mutex<CriticalSectionRawMutex, RefCell<Machine>> =
     Mutex::new(RefCell::new(Machine::new()));
 static LEDS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The mic task heard the wake word: the turn task chimes and runs the turn.
+static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The chime is playing: the listener is off and nothing is kept or sent.
+static CHIMING: AtomicBool = AtomicBool::new(false);
 
 /// Feeds an event to the state machine and wakes the LED task.
 fn send(e: Event) {
@@ -137,7 +148,14 @@ async fn main(spawner: Spawner) -> ! {
         Input<'static>,
         Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up))
     );
-    spawner.spawn(mic_task(mic, mic_buf, button).unwrap());
+    static WORD_ARENA: ConstStaticCell<[u8; word::ARENA]> = ConstStaticCell::new([0; word::ARENA]);
+    static VAD_ARENA: ConstStaticCell<[u8; vad::ARENA]> = ConstStaticCell::new([0; vad::ARENA]);
+    let listener = Listener::new(
+        Interp::new(&word::MODEL, WORD_ARENA.take()),
+        Interp::new(&vad::MODEL, VAD_ARENA.take()),
+    );
+    info!("wake word: {}", word::WAKE_WORD);
+    spawner.spawn(mic_task(mic, mic_buf, button, listener).unwrap());
     let server: SocketAddrV4 = SERVER.parse().expect("ODYSSEUS_SERVER must be ip:port");
     spawner.spawn(
         turn_task(Turn {
@@ -165,17 +183,21 @@ fn i2s_config(format: DataFormat) -> TdmConfig {
         .with_channels(Channels::STEREO)
 }
 
-/// Keeps the mic DMA drained. Its PCM goes into MIC only while the machine is Recording (the
-/// Recording LED is lit) *and* BOOT is down, so no audio from after the release is queued. A DMA stream that
-/// overflows stops for good (Wi-Fi start-up can hold the CPU longer than the buffer lasts), so a
-/// stopped transfer is restarted.
+/// Keeps the mic DMA drained and runs the listener (wake word, then the request's start and
+/// end) on every sample. PCM goes into MIC only while capturing: Recording (the Recording LED
+/// is lit) and, for a BOOT turn, BOOT still down. While Waiting it goes to the pre-roll, which
+/// heads the upload when speech starts. A DMA stream that overflows stops for good (Wi-Fi
+/// start-up can hold the CPU longer than the buffer lasts), so a stopped transfer is restarted.
 #[embassy_executor::task]
 async fn mic_task(
     mut rx: I2sRx<'static, Blocking>,
     mut buf: DmaRxStreamBuf,
     button: &'static Input<'static>,
+    mut listener: Listener,
 ) {
     let (mut frames, mut pcm) = ([0u8; 1024], [0u8; 256]);
+    let mut preroll = PreRoll::<PRE_ROLL>::new();
+    let (mut worst, mut busy, mut since) = (0u64, 0u64, Instant::now());
     loop {
         let mut t = rx.read(buf).map_err(|e| e.0).unwrap();
         while !t.is_done() {
@@ -184,9 +206,29 @@ async fn mic_task(
                 let want = t.available_bytes().min(frames.len()) & !7;
                 let got = t.pop(&mut frames[..want]);
                 let n = mic_frames_to_pcm(&frames[..got], &mut pcm);
-                if capturing(button) && MIC.try_write(&pcm[..n]).unwrap_or(0) < n {
-                    warn!("mic: pipe full, dropped audio");
+                let start = Instant::now();
+                listen(&mut listener, &mut preroll, &pcm[..n]);
+                let us = start.elapsed().as_micros();
+                (worst, busy) = (worst.max(us), busy + us);
+                let (capture, waiting) = MACHINE.lock(|m| {
+                    let m = m.borrow();
+                    (capturing(&m, button), m.state == State::Waiting && !CHIMING.load(Ordering::Relaxed))
+                });
+                if capture {
+                    if MIC.try_write(&pcm[..n]).unwrap_or(0) < n {
+                        warn!("mic: pipe full, dropped audio");
+                    }
+                } else if waiting {
+                    preroll.push(&pcm[..n]);
+                } else {
+                    preroll.clear();
                 }
+            }
+            let elapsed = since.elapsed().as_micros();
+            if elapsed >= 10_000_000 {
+                // timing gate: the listener must keep well inside real time
+                info!("listen: worst {worst} us per <=8 ms chunk, {}% busy", busy * 100 / elapsed);
+                (worst, busy, since) = (0, 0, Instant::now());
             }
             Timer::after_millis(5).await;
         }
@@ -195,8 +237,39 @@ async fn mic_task(
     }
 }
 
-fn capturing(button: &Input<'static>) -> bool {
-    button.is_low() && MACHINE.lock(|m| m.borrow().capturing())
+/// Runs one chunk of PCM through the listener in the machine's current mode and acts on what
+/// it hears.
+fn listen(l: &mut Listener, preroll: &mut PreRoll<PRE_ROLL>, pcm: &[u8]) {
+    let mode = MACHINE.lock(|m| m.borrow().mode(CHIMING.load(Ordering::Relaxed)));
+    for s in pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])) {
+        match l.push(mode, s) {
+            Some(Heard::Word) => {
+                info!("wake: heard {}", word::WAKE_WORD);
+                MIC.clear();
+                send(Event::Woke);
+                WAKE.signal(());
+            }
+            Some(Heard::SpeechStart) => {
+                preroll.take(|mut b| {
+                    while let Ok(n @ 1..) = MIC.try_write(b) {
+                        b = &b[n..];
+                    }
+                });
+                send(Event::SpeechStarted);
+            }
+            Some(Heard::SpeechEnd) => send(Event::SpeechEnded),
+            Some(Heard::Timeout) => {
+                info!("wake: no request, listening again");
+                send(Event::WaitTimedOut);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Audio may go to the server: Recording, and for a BOOT turn only while BOOT is down.
+fn capturing(m: &Machine, button: &Input<'static>) -> bool {
+    m.capturing() && (m.woke || button.is_low())
 }
 
 /// False once Wi-Fi dropped mid-turn: the turn must end now, whatever the link does next.
@@ -243,13 +316,20 @@ impl From<embassy_net::tcp::Error> for TurnError {
 #[embassy_executor::task]
 async fn turn_task(mut turn: Turn) {
     loop {
-        wait_button(turn.button, true).await;
-        if MACHINE.lock(|m| m.borrow().state) != State::Ready {
-            wait_button(turn.button, false).await; // busy or offline: ignore the press
-            continue;
+        let woke = wait_trigger(turn.button).await;
+        if woke {
+            turn.play_chime().await;
+            if !wait_for_speech().await {
+                continue; // nothing said (or Wi-Fi dropped): nothing was sent
+            }
+        } else {
+            if MACHINE.lock(|m| m.borrow().state) != State::Ready {
+                wait_button(turn.button, false).await; // busy or offline: ignore the press
+                continue;
+            }
+            send(Event::Pressed);
         }
-        send(Event::Pressed);
-        let r = turn.run().await;
+        let r = turn.run(woke).await;
         match r {
             Ok(()) => send(Event::ReplyDone),
             Err(TurnError::Connect) => {
@@ -261,7 +341,37 @@ async fn turn_task(mut turn: Turn) {
                 send(Event::TurnFailed)
             }
         }
-        wait_button(turn.button, false).await;
+        if !woke {
+            wait_button(turn.button, false).await;
+        }
+        WAKE.reset();
+    }
+}
+
+/// The next turn's start: true for the wake word, false for BOOT held 20 ms.
+async fn wait_trigger(b: &Input<'static>) -> bool {
+    let mut stable = 0;
+    loop {
+        if WAKE.try_take().is_some() {
+            return true;
+        }
+        stable = if b.is_low() { stable + 1 } else { 0 };
+        if stable >= 4 {
+            return false;
+        }
+        Timer::after_millis(5).await;
+    }
+}
+
+/// After the chime: true once the request starts (Recording), false if the machine leaves
+/// Waiting any other way (5 s of nothing, Wi-Fi down).
+async fn wait_for_speech() -> bool {
+    loop {
+        match MACHINE.lock(|m| m.borrow().state) {
+            State::Recording => return true,
+            State::Waiting => Timer::after_millis(10).await,
+            _ => return false,
+        }
     }
 }
 
@@ -275,27 +385,46 @@ async fn wait_button(b: &Input<'static>, down: bool) {
 }
 
 impl Turn {
-    async fn run(&mut self) -> Result<(), TurnError> {
+    /// The wake chime, with the listener off and capture blocked while it sounds.
+    async fn play_chime(&mut self) {
+        CHIMING.store(true, Ordering::Relaxed);
+        let mut buf = [0u8; CHIME_BYTES];
+        let n = odysseus::audio::chime(&mut buf);
+        let mut player = Player::new(self.amp.take().unwrap(), self.amp_buf.take().unwrap());
+        player.play(&buf[..n]).await;
+        let (amp, amp_buf) = player.drain().await;
+        (self.amp, self.amp_buf) = (Some(amp), Some(amp_buf));
+        CHIMING.store(false, Ordering::Relaxed);
+    }
+
+    /// One turn. `woke`: started by the wake word, so the pre-roll is already in MIC and the
+    /// upload ends when the listener hears the request end; otherwise it ends at BOOT's release.
+    async fn run(&mut self, woke: bool) -> Result<(), TurnError> {
         let mut sock = TcpSocket::new(self.stack, &mut self.rx[..], &mut self.tx[..]);
         sock.set_timeout(Some(Duration::from_secs(35))); // backstop; the read timeouts below are tighter
-        MIC.clear();
+        if !woke {
+            MIC.clear();
+        }
         let ep = (*self.server.ip(), self.server.port());
         match with_timeout(Duration::from_secs(3), sock.connect(ep)).await {
             Ok(Ok(())) => {}
             _ => return Err(TurnError::Connect),
         }
 
-        // Upload while the button is held, up to 30 s.
+        // Upload until the request ends (BOOT released / speech over), up to 30 s.
         let mut head = [0u8; 256];
         let n = request_head(SERVER, &mut head);
         put(&mut sock, &head[..n]).await?;
         let (mut pcm, mut samples, mut released) = ([0u8; 2048], 0u32, 0u32);
         loop {
             released = if self.button.is_high() { released + 1 } else { 0 };
-            let end = if released >= 4 {
-                Some(Event::Released)
-            } else if samples >= MAX_TURN_SAMPLES {
-                Some(Event::CapReached)
+            // Some(event to send); Some(None) when the mic task already ended it (SpeechEnded)
+            let end = if samples >= MAX_TURN_SAMPLES {
+                Some(Some(Event::CapReached))
+            } else if woke {
+                (MACHINE.lock(|m| m.borrow().state) != State::Recording).then_some(None)
+            } else if released >= 4 {
+                Some(Some(Event::Released))
             } else {
                 None
             };
@@ -317,7 +446,9 @@ impl Turn {
             }
             if let (Some(e), 0) = (end, n) {
                 put(&mut sock, LAST_CHUNK).await?;
-                send(e);
+                if let Some(e) = e {
+                    send(e);
+                }
                 break;
             }
         }

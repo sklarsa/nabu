@@ -13,10 +13,24 @@ pub mod vad {
     include!("../../models/vad/vad.rs");
 }
 
-/// A second public model, so the tests cover every op a wake-word model uses (SPLIT_V etc.).
-#[cfg(test)]
+/// microWakeWord's pretrained "Okay Nabu" (Apache-2.0): the wake word until a trained
+/// "Odysseus" exists, and the tests' second model (it covers SPLIT_V and the rest).
 pub mod okay_nabu {
     use super::model::*;
     static WEIGHTS: &[u8] = include_bytes!("../../models/okay_nabu/okay_nabu.bin");
     include!("../../models/okay_nabu/okay_nabu.rs");
 }
+
+/// The user's trained "Odysseus" (git-ignored; build.rs sets `have_odysseus` when present).
+#[cfg(have_odysseus)]
+pub mod odysseus {
+    use super::model::*;
+    static WEIGHTS: &[u8] = include_bytes!("../../models/odysseus/odysseus.bin");
+    include!("../../models/odysseus/odysseus.rs");
+}
+
+/// The wake word the firmware listens for.
+#[cfg(have_odysseus)]
+pub use odysseus as word;
+#[cfg(not(have_odysseus))]
+pub use okay_nabu as word;

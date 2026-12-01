@@ -31,8 +31,8 @@ pub enum Op {
 
 pub const NO_BIAS: u32 = u32::MAX;
 
-/// CONV_2D (`depth_multiplier == 0`, filter `[out_c, h, w, in_c]`) or DEPTHWISE_CONV_2D
-/// (filter `[1, h, w, out_c]`), batch 1, NHWC, per-channel requantisation.
+/// CONV_2D (filter `[out_c, h, w, in_c]`) or DEPTHWISE_CONV_2D (`depthwise`, filter
+/// `[1, h, w, out_c]`), batch 1, NHWC, per-channel requantisation.
 pub struct Conv {
     pub input: u32,
     pub in_shape: [u16; 3],
@@ -43,6 +43,8 @@ pub struct Conv {
     pub out_shape: [u16; 3],
     pub stride: [u16; 2],
     pub pad: [u16; 2],
+    pub depthwise: bool,
+    /// Never 0 (the exporter writes 1 for CONV_2D), so dividing by it can't trap.
     pub depth_multiplier: u16,
     pub in_zp: i32,
     pub out_zp: i32,
@@ -153,7 +155,7 @@ fn conv(c: &Conv, w: &[u8], arena: &mut [u8]) {
                         if y < 0 || y >= ih || x < 0 || x >= iw {
                             continue;
                         }
-                        if c.depth_multiplier == 0 {
+                        if !c.depthwise {
                             // filter [oc, fh, fw, ic]
                             let f = c.filter as usize + (((o as i32 * fh + ky) * fw + kx) * ic) as usize;
                             for ch in 0..ic {

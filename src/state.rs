@@ -66,6 +66,16 @@ impl Machine {
         };
     }
 
+    /// Mic audio may go to the server only now: the Recording LED is lit in this state alone.
+    pub fn capturing(&self) -> bool {
+        self.state == State::Recording
+    }
+
+    /// A turn is running. When this goes false mid-turn (Wi-Fi dropped), the turn must end.
+    pub fn in_turn(&self) -> bool {
+        matches!(self.state, State::Recording | State::Processing | State::Playing)
+    }
+
     pub fn leds(&self) -> Leds {
         Leds {
             ready: self.state == State::Ready,
@@ -180,6 +190,26 @@ mod tests {
         let mut m = at(State::Processing, true);
         m.on(ReplyDone);
         assert_eq!((m.state, m.error), (State::Ready, false));
+    }
+
+    #[test]
+    fn capturing_only_while_recording() {
+        for s in [State::Connecting, State::Ready, State::Processing, State::Playing] {
+            assert!(!at(s, false).capturing(), "{s:?}");
+        }
+        assert!(at(State::Recording, false).capturing());
+    }
+
+    #[test]
+    fn wifi_down_ends_the_turn() {
+        for s in [State::Recording, State::Processing, State::Playing] {
+            let mut m = at(s, false);
+            assert!(m.in_turn(), "{s:?}");
+            m.on(WifiDown);
+            assert!(!m.in_turn() && !m.capturing(), "{s:?}");
+            m.on(WifiUp); // Ready again: the old turn must stay over
+            assert!(!m.in_turn(), "{s:?}");
+        }
     }
 
     #[test]

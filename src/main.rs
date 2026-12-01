@@ -227,7 +227,10 @@ async fn turn_task(mut turn: Turn) {
         RECORDING.store(false, Relaxed);
         match r {
             Ok(()) => send(Event::ReplyDone),
-            Err(TurnError::Connect) => send(Event::ConnectFailed),
+            Err(TurnError::Connect) => {
+                warn!("turn: can't reach {SERVER}");
+                send(Event::ConnectFailed)
+            }
             Err(e) => {
                 warn!("turn failed: {e:?}");
                 send(Event::TurnFailed)

@@ -13,3 +13,11 @@ record out="mic.wav" port="/dev/ttyACM0":
     stty -F {{port}} raw -echo -hupcl
     timeout 10 cat {{port}} > /tmp/magi-mic.txt || true
     python3 scripts/hex2wav.py /tmp/magi-mic.txt {{out}}
+
+# Stub server: echoes each turn (--save DIR keeps WAVs, --reply FILE.wav plays a fixed reply)
+serve *args:
+    python3 server/stub.py {{args}}
+
+# Stub server tests
+test-server:
+    cd server && python3 -m unittest test_stub

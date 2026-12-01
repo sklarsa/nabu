@@ -71,8 +71,6 @@ macro_rules! mk_static {
 static MACHINE: Mutex<CriticalSectionRawMutex, RefCell<Machine>> =
     Mutex::new(RefCell::new(Machine::new()));
 static LEDS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// The mic task heard the wake word: the turn task chimes and runs the turn.
-static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The chime is playing: the listener is off and nothing is kept or sent.
 static CHIMING: AtomicBool = AtomicBool::new(false);
 
@@ -215,7 +213,7 @@ async fn mic_task(
                     (capturing(&m, button), m.state == State::Waiting && !CHIMING.load(Ordering::Relaxed))
                 });
                 if capture {
-                    if MIC.try_write(&pcm[..n]).unwrap_or(0) < n {
+                    if !to_mic(&pcm[..n]) {
                         warn!("mic: pipe full, dropped audio");
                     }
                 } else if waiting {
@@ -246,14 +244,11 @@ fn listen(l: &mut Listener, preroll: &mut PreRoll<PRE_ROLL>, pcm: &[u8]) {
             Some(Heard::Word) => {
                 info!("wake: heard {}", word::WAKE_WORD);
                 MIC.clear();
-                send(Event::Woke);
-                WAKE.signal(());
+                send(Event::Woke); // Waiting: the turn task picks it up from the machine
             }
             Some(Heard::SpeechStart) => {
-                preroll.take(|mut b| {
-                    while let Ok(n @ 1..) = MIC.try_write(b) {
-                        b = &b[n..];
-                    }
+                preroll.take(|b| {
+                    to_mic(b);
                 });
                 send(Event::SpeechStarted);
             }
@@ -265,6 +260,18 @@ fn listen(l: &mut Listener, preroll: &mut PreRoll<PRE_ROLL>, pcm: &[u8]) {
             None => {}
         }
     }
+}
+
+/// Queues all of `b` for the upload if it fits. A write stops at the pipe's wrap point, so it
+/// takes as many as needed. False if bytes were dropped (the pipe really is full).
+fn to_mic(mut b: &[u8]) -> bool {
+    while !b.is_empty() {
+        match MIC.try_write(b) {
+            Ok(n @ 1..) => b = &b[n..],
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Audio may go to the server: Recording, and for a BOOT turn only while BOOT is down.
@@ -344,15 +351,15 @@ async fn turn_task(mut turn: Turn) {
         if !woke {
             wait_button(turn.button, false).await;
         }
-        WAKE.reset();
     }
 }
 
-/// The next turn's start: true for the wake word, false for BOOT held 20 ms.
+/// The next turn's start: true for the wake word (the machine is Waiting: only `Woke` from
+/// Ready gets there), false for BOOT held 20 ms.
 async fn wait_trigger(b: &Input<'static>) -> bool {
     let mut stable = 0;
     loop {
-        if WAKE.try_take().is_some() {
+        if MACHINE.lock(|m| m.borrow().state) == State::Waiting {
             return true;
         }
         stable = if b.is_low() { stable + 1 } else { 0 };

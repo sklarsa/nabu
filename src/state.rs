@@ -77,7 +77,7 @@ impl Machine {
             (Waiting, SpeechStarted) => (Recording, self.error),
             (Waiting, WaitTimedOut) => (Ready, self.error),
             (Recording, Released | CapReached | SpeechEnded) => (Processing, self.error),
-            (Recording, ConnectFailed) => (Ready, true),
+            (Recording | Processing, ConnectFailed) => (Ready, true),
             (Processing, FirstReplyByte) => (Playing, self.error),
             (Processing | Playing, ReplyDone) => (Ready, false),
             (Recording | Processing | Playing, TurnFailed) => (Ready, true),
@@ -364,5 +364,15 @@ mod tests {
         let mut m = at(State::Ready, false);
         m.on(Pressed);
         assert_eq!(m.mode(false), Mode::Off);
+    }
+
+    #[test]
+    fn connect_failed_after_speech_ended() {
+        // a short wake request can end while the turn is still connecting
+        let mut m = at(State::Ready, false);
+        for e in [Woke, SpeechStarted, SpeechEnded, ConnectFailed] {
+            m.on(e);
+        }
+        assert_eq!((m.state, m.error), (State::Ready, true));
     }
 }

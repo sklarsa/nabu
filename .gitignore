@@ -1,3 +1,5 @@
 target/
 *.wav
 __pycache__/
+training/data/
+models/odysseus/

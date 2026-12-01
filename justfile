@@ -1,0 +1,15 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default:
+    @just --list
+
+# Build and flash over USB
+flash:
+    . ~/export-esp.sh && cargo run --release
+
+# Reset the board, capture its first 4 s recording, write <out> (16 kHz mono)
+record out="mic.wav" port="/dev/ttyACM0":
+    espflash reset --chip esp32s3 --port {{port}} >/dev/null
+    stty -F {{port}} raw -echo -hupcl
+    timeout 10 cat {{port}} > /tmp/magi-mic.txt || true
+    python3 scripts/hex2wav.py /tmp/magi-mic.txt {{out}}

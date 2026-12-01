@@ -5,7 +5,7 @@ default:
 
 # Build and flash over USB
 flash:
-    . ~/export-esp.sh && cargo run --release
+    . scripts/env.sh && cargo run --release
 
 # Reset the board, capture its first 4 s recording, write <out> (16 kHz mono)
 record out="mic.wav" port="/dev/ttyACM0":
@@ -25,3 +25,7 @@ test-server:
 # Host tests for src/lib.rs
 test *args:
     scripts/host-test.sh {{args}}
+
+# Watch the board's log
+monitor:
+    espflash monitor --chip esp32s3 --non-interactive

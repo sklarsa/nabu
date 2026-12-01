@@ -14,6 +14,11 @@ up:
 down:
     docker compose -f server/compose.yml down
 
+# Server tests, inside the bot image
+server-test:
+    docker compose -f server/compose.yml build odysseus
+    docker compose -f server/compose.yml run --rm --no-deps odysseus python -m unittest discover -s /app
+
 logs *args:
     docker compose -f server/compose.yml logs -f {{args}}
 

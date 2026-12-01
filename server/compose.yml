@@ -40,5 +40,16 @@ services:
     <<: *hardening
     build: egress
 
+  odysseus:
+    <<: *hardening
+    build: .
+    depends_on:
+      speech-init: {condition: service_completed_successfully}
+      search: {condition: service_started}
+      egress: {condition: service_started}
+    env_file: .env
+    volumes: [./odysseus.toml:/app/odysseus.toml:ro]
+    ports: ["8080:8080"]
+
 volumes:
   hf-cache:

@@ -1,217 +1,241 @@
-# odysseus, project 3: the real server
+# odysseus, project 3: the real server (Pipecat, conversations)
 
 ## Intent
 
-The device (project 1) and the wake word (project 2) send a spoken request to `POST /turn`
-(`docs/api.md`) and play whatever audio comes back. Today the server is `server/stub.py`, which
-echoes. This project replaces it with a real one: speech in, a short spoken answer out, on the
-user's own machine, able to look things up on the web.
+Say "Okay Nabu" (later "Odysseus"), hear the chime, and talk with the assistant: ask, hear a
+short spoken answer, ask a follow-up without the wake word, and let it drop back to listening
+for the word when you stop. Everything runs on the user's machine; the assistant can search
+the web and read the pages it finds.
 
-Why: privacy (no cloud accounts; the only thing leaving the network is a search query, through
-the user's own SearXNG) and learning. The eventual brain is **pi** run one-shot, so the brain
-must be swappable without touching the rest. Models change and get updated often; swapping any
-model is a config change, not a code change.
+Why: privacy (no cloud accounts; the only traffic leaving the network is web searches and page
+fetches, through the user's own SearXNG and server) and learning. The brain will later be **pi**
+run one-shot, and models change often, so every model is swappable without code changes, and
+the assistant is built on an existing framework rather than hand-rolled glue.
 
 ## Goals
 
-- `/turn` = speech-to-text → brain → trim → text-to-speech → device audio. A fixed flow with
-  **three pluggable slots** (STT, brain, TTS), each a URL + model in config.
-- The brain can call **one tool, `web_search`**, backed by a self-hosted SearXNG.
-- **Short answers**: one sentence, two at most; a user should not get bored listening.
-- Something always plays: a timeout plays a short "sorry, that took too long".
-- **All Docker**, and a spoken sentence can't reach the host.
+- **Conversations:** the wake word opens a session; follow-ups need no wake word; ~6 s of
+  silence after a reply (or after the chime, if nothing is said) ends the session.
+- **Short answers:** one sentence, two at most; nobody gets bored listening.
+- **Smart enough to find things out:** `web_search` + `read_page`.
+- **Fast:** reply audio starts ~2 s after the user stops talking (measured in the spike:
+  1.9–2.4 s with Whisper-small on CPU).
+- **Pluggable:** STT, LLM and TTS are each a URL + model in config.
+- **All Docker**, and nothing said (or read on a web page) can reach the host or the LAN.
 
 ## Non-goals
 
-- pi (later; see "Later: pi"). Home control, QuestDB, other tools.
-- `read_page` / fetching URLs (later; needs private-address blocking, see Safety).
-- Streaming reply audio, WebSocket, interrupting replies.
-- Conversation memory: each turn stands alone (call).
-- Storing transcripts or audio. Might come later; keep the turn's text in one place in code
-  so a store can be added, but build none now.
-- Running the LLM: Radiance is already up and managed separately.
+- Barge-in (interrupting a reply by talking): needs echo cancellation; the mic is muted while
+  the reply plays.
+- pi (later; see "Later: pi"). Home control, QuestDB, a weather API.
+- Storing transcripts or audio (might come later; build none now).
+- Running the LLM (Radiance is managed separately).
+- Training "Odysseus" (separate, already planned; drops in with no server change).
 
 ## Anti-goals
 
-- Anything a spoken sentence (or a search result) can do to the host: no shell tool, no host
-  mounts, no Docker socket, ever.
-- Search through a cloud API with an account/key.
-- A model choice baked into code or an image.
-- Installing anything on the host besides containers.
-- Long, rambling answers.
+- Audio reaching the server outside a session (session = Recording LED on).
+- The wake word detected on the server (needs always-on streaming: rejected).
+- Any tool that touches the host or LAN; host mounts; the Docker socket.
+- Search through a cloud API with an account.
+- A model baked into code or an image.
+- Rambling answers; spoken announcements like "let me search for that".
 
 ## Constraints and facts
 
-- API (unchanged): request and reply raw s16le 16 kHz mono; empty body valid; empty 200 =
-  nothing to say; non-200 = device error LED. Device timeouts: connect 3 s, first reply byte
-  30 s, stall 5 s.
-- LLM today: container `radiance-qwen38-r4d` (`stilldeadcode/radiance:1.6.0`), model
-  `qwen38-fp8`, `http://192.168.7.73:8100/v1/chat/completions`, tools supported, bearer key
-  required, host networking, both GPUs with 96 MiB headroom → **STT and TTS run on CPU**
-  (24 cores, 60 GB RAM). The key goes in `server/.env` (git-ignored).
-- Radiance and hipfire serve LLMs only (no STT/TTS); both speak the OpenAI chat API.
-- **Measured (2026-12-01, 8 mixed questions, thinking off):** latency 0.1–0.7 s per answer.
-  Length is set by the prompt, not `max_tokens`:
-
-  | system prompt | mean | max |
-  |---|---|---|
-  | "one or two short spoken sentences" | 31 words (~12 s) | 48 |
-  | "at most 30 words, answer first" | 23 (~9 s) | 37 |
-  | **"one sentence, two at most, under 25 words, lead with the answer"** | **19 (~8 s)** | **33** |
-  | "one sentence, under 20 words" | 13 (~5 s) | 17 — curt |
-
-  Thinking off got "who won the 1986 World Cup?" wrong twice (said West Germany) → search.
+- LLM today: container `radiance-qwen38-r4d`, model `qwen38-fp8`,
+  `http://192.168.7.73:8100/v1`, OpenAI chat API with tools, bearer key (goes in
+  `server/.env`, git-ignored). Both GPUs full → STT/TTS on CPU.
+- Thinking off per request: `reasoning_effort = "none"`. Answers start in ~0.02 s.
+- **Spike results (2026-12-01, Pipecat 1.17.0, throwaway, deleted):** a ~60-line Pipecat bot
+  over a raw-PCM WebSocket with speaches (faster-whisper-small, Kokoro) + Radiance + SearXNG
+  worked end to end: correct 1986 World Cup answer, tool loop with search (0.7 s), TTS
+  streamed per sentence. Found: Pipecat's `OpenAITTSService` rejects non-OpenAI voice names
+  (`af_heart`); the model announced its search aloud; SearXNG snippets lacked a weather
+  forecast (→ `read_page`); many deprecation warnings (pin the version).
+- Prompt measurements (thinking off, 8 questions): "Answer in one sentence, two at most, under
+  25 words. Lead with the answer." → mean 19 words (~8 s), max 33.
+- Pipecat supports server-side turn detection (Silero VAD, smart-turn analyzer, speech-timeout
+  stop strategies), user-mute strategies, idle events, and direct functions as tools.
+- speaches: `ghcr.io/speaches-ai/speaches:latest-cpu` (pin by digest), models pulled with
+  `POST /v1/models/{id}`. The host's stale ghcr login gets "denied"; pull anonymously.
+- Everything runs on this PC (192.168.7.73), the same host as Radiance; the spike's latency
+  was measured here, so STT/TTS share the CPU with Radiance's host side.
+- Firmware today (main `44b6f1d`): wake word (microWakeWord "Okay Nabu") + on-chip VAD +
+  `Waiting` state + 300 ms pre-roll + chime + HTTP `POST /turn` client (`src/http.rs`) +
+  BOOT push-to-talk. Board: ESP32-S3, 2 MB PSRAM.
 
 ## Approaches considered
 
-- **A. Thin server, separate OpenAI-compatible services, server runs the tool loop itself
-  (picked).** One fixed tool, no shell; isolation = the container.
-- **B. pi in a locked-down container now.** pi has no sandbox of its own: it runs as the
-  invoking user with `bash`/`write`/`edit` and loads `~/.pi` (keys, extensions, MCP). Its
-  `--tools` allowlist filters, it doesn't isolate. Safe only with the same container walls as
-  A, plus Node, a pi search extension and a clean config. More to build for the same result
-  today.
-- **C. All-in-one image** with Whisper/Piper linked in: a new speech model = rebuild. Rejected
-  for pluggability.
-- **D. Gemma 4 hears audio directly** on Radiance: GPUs full, ties the brain to one family.
+- **A. Pipecat over a WebSocket session, server-side turn-taking (picked).** Conversations,
+  sentence-streamed replies, tool loop and turn detection come from Pipecat; the firmware
+  loses its VAD and HTTP code and gains a small WebSocket client.
+- **B. Hand-written glue behind the existing `POST /turn`.** ~200 lines, no firmware change,
+  but one request per wake word (no conversations), reply only after the full answer, and
+  reinvents what Pipecat does.
+- **C. Pipecat with on-board turn detection** (board sends start/stop). Works, but each
+  follow-up needs the chip's VAD plus timers for the follow-up window: turn-taking built twice.
+- **D. Pipecat's own wake phrase** (transcript match). Needs the mic streamed to the server
+  all the time: rejected for privacy, CPU and reliability.
 
 ## Design
 
+### Protocol (`docs/api.md`, replaces `POST /turn`)
+
+WebSocket `ws://<ODYSSEUS_SERVER>/session`, one per conversation.
+
+- **Device → server, binary:** mic audio, 16 kHz s16le mono, sent only while the device is
+  listening (from session open until a `speaking` event, and again after it has finished
+  playing everything and received `listening`).
+- **Server → device, binary:** reply audio, same format.
+- **Server → device, text (JSON):** `{"type":"listening"}` (your turn),
+  `{"type":"thinking"}` (turn ended, working), `{"type":"speaking"}` (reply audio follows),
+  then `listening` again after the last reply byte. The server closes the socket to end the
+  session (idle, cap, error). Device → server text: none.
+- Server ends the session after `idle_secs` (6) with no user speech once it is the user's
+  turn, and after `session_cap_secs` (300) in any case. The device closes if it gets no
+  frame or pong for 10 s (pings every 5 s).
+
+### Firmware changes
+
+- Remove: on-chip VAD model and `Mode::Speech`, `Waiting` state and its timeouts, the
+  pre-roll buffer, `src/http.rs`, the 30 s turn cap, BOOT hold-to-talk.
+- Keep: wake word (`Mode::Word` in Ready), chime (mic discarded while chiming), Player, LEDs.
+- New state flow: Ready —(word or BOOT press)→ chime → open socket → **Listening** (Recording
+  LED; mic streamed) —`thinking`→ **Thinking** (Processing LED; mic not sent) —`speaking`→
+  **Speaking** (Playing LED; reply played; mic not sent) —`listening` + playback drained→
+  Listening … socket closed → Ready. Connect failure or socket error → Ready + error LED.
+  Wake word off for the whole session (the reply can't re-trigger it); warm-up after.
+- New `src/ws.rs`: a minimal RFC 6455 client (handshake, masked binary/text frames out,
+  unmasked frames in, ping/pong, close) with host tests, or the `embedded-websocket` crate if
+  it fits no_std/embassy cleanly (builder's call; prefer the crate).
+
 ### Containers (`server/compose.yml`)
 
-- **`speech`**: [speaches](https://github.com/speaches-ai/speaches) CPU image, pinned tag.
-  OpenAI-compatible STT (faster-whisper) and TTS (Kokoro/Piper). Models in a named volume,
-  **downloaded on container start** (entrypoint or one-shot init service pulls the configured
-  models before `odysseus` starts — `depends_on` with a healthcheck).
-- **`search`**: SearXNG, pinned tag, JSON output enabled in its `settings.yml`
-  (`server/searxng/settings.yml`, committed), no published port.
-- **`odysseus`**: built from `server/Dockerfile` (python slim + ffmpeg). Publishes `:8080` (the
-  board's flashed target; stop the stub first). Reads `server/odysseus.toml` (mounted
-  read-only) and `server/.env`.
-- Radiance stays outside compose; `odysseus` reaches it at `192.168.7.73:8100`.
+- **`speech`**: speaches CPU, pinned; models (`Systran/faster-whisper-small`,
+  `speaches-ai/Kokoro-82M-v1.0-ONNX`) pulled before `odysseus` starts (init step +
+  healthcheck), cached in a named volume.
+- **`search`**: SearXNG, pinned, JSON format on, limiter off (`server/searxng/settings.yml`).
+- **`odysseus`**: Pipecat (pinned) + FastAPI/uvicorn + trafilatura, `server/Dockerfile`,
+  publishes `:8080`; reads `server/odysseus.toml` (read-only mount) and `server/.env`.
+- **`egress`**: smokescreen, the only path `read_page` uses; default deny of non-public
+  addresses, no allowlist of internal hosts.
+- Network-level isolation beyond that (host firewall rules, internal-only networks) is not
+  built (call): `search` and `speech` need the internet (searches, model pulls), `odysseus`
+  needs Radiance on this host, and the model has no tool that opens connections except
+  through `egress`. Revisit if tools that run code (pi) arrive.
+- All: non-root, `read_only` + tmpfs `/tmp`, `cap_drop: [ALL]`, `no-new-privileges`, no host
+  mounts beyond the config files, never the Docker socket; `speech`/`search` publish nothing.
+- `just up` / `down` / `logs`. The old stub (`server/stub.py`) and `just serve` are removed.
 
-`just up` / `down` / `logs` wrap `docker compose -f server/compose.yml`.
+### Protocol details (calls)
 
-### Safety (all containers)
+- The server sends `listening` right after the socket opens.
+- `thinking` may be followed by `listening` with no `speaking` (empty transcript or reply).
+- The server paces reply audio at real time (Pipecat's output transport does), so
+  `listening` and the idle timer line up with the end of playback.
+- The board opens the socket while the chime plays and streams from the moment it is open
+  and the chime has ended; mic audio during the chime is discarded, as today.
+- A good connect clears the error LED. BOOT during a session ends it (board closes the socket);
+  handy to cut a reply short.
+- One session at a time: a new connection closes the previous one.
+- `log_text` covers transcripts, replies and tool queries/URLs in the log lines.
 
-Non-root user, `read_only: true` (tmpfs `/tmp`), `cap_drop: [ALL]`,
-`no-new-privileges`, **no host bind mounts except the read-only config files**, never
-`/var/run/docker.sock`. `speech` and `search` publish no ports. The model's only power is
-`web_search(query)`, which goes to SearXNG and returns titles + snippets as text. Search
-results are untrusted text fed to the model; with no other tools, the worst they can do is
-make the answer wrong.
+### The bot (`server/bot.py`)
 
-### The server (`server/odysseus.py`)
+Per WebSocket connection, one Pipecat pipeline:
+`transport.input() → STT → user aggregator → LLM → TTS → transport.output() → assistant aggregator`.
 
-Python 3: stdlib `http.server`/`tomllib`/`wave`/`subprocess` (ffmpeg) plus the official
-**`openai`** package (pinned, in the image) for the STT, chat-with-tools and TTS calls —
-don't hand-roll multipart or tool-call parsing. SearXNG is one `urllib` GET. Reuses the
-stub's body reader. The server is glue only; the heavy parts are existing projects (speaches,
-SearXNG, Radiance). Voice-agent frameworks (Pipecat, LiveKit Agents) target realtime streaming
-and Home Assistant Assist brings all of Home Assistant: overkill for one request per turn. A turn:
+- Transport: Pipecat's FastAPI WebSocket transport with our serializer: binary ↔ audio
+  frames; Pipecat's user-turn/bot-speaking frames → the `listening`/`thinking`/`speaking` text
+  events.
+- Turns: Silero VAD + a stop strategy chosen by measurement (smart-turn if it runs well on
+  CPU, else a speech timeout ~0.8 s). User muted while the bot speaks. Idle → end session.
+- STT: `OpenAISTTService` → `[stt]` URL/model. LLM: `OpenAILLMService` → `[llm]`, with
+  `extra = { reasoning_effort = "none" }`, `max_tokens`. TTS → `[tts]`: a small TTS service
+  for OpenAI-compatible servers that passes `voice` through (Pipecat's OpenAI one validates
+  against OpenAI's voice list). Markdown stripped before TTS (Pipecat's text filter).
+- Conversation context lives for the session only.
+- Errors (LLM/STT/TTS failure, tool timeout) → the bot says "Sorry, something went wrong."
+  (pre-synthesised at startup) and keeps the session; three in a row → close.
 
-1. Read body. Empty → 200 empty.
-2. **STT**: wrap PCM in WAV, multipart POST `{stt.url}/v1/audio/transcriptions`. Empty text →
-   200 empty.
-3. **Brain** (`brain.kind = "chat"`): POST `{brain.url}/v1/chat/completions` with the system
-   prompt, the transcript, `tools = [web_search]`, `max_tokens`, plus `brain.extra` merged in
-   (`reasoning_effort = "none"`). If the reply has tool calls, run them (SearXNG
-   `/search?q=…&format=json`, top `search.results` hits as title + snippet), append, call
-   again. At most `brain.max_rounds` (2) tool rounds; after that, one last call without tools.
-4. **Trim**: strip markdown/emoji, cut to the last full sentence within `trim.max_chars`.
-5. **TTS**: POST `{tts.url}/v1/audio/speech` (`response_format = "wav"`).
-6. **To device**: ffmpeg → s16le 16 kHz mono. 200 with Content-Length.
+### Tools (`server/tools.py`)
 
-**Limits:**
-- Turn deadline 25 s (under the device's 30 s). Each HTTP call gets the time left.
-- Deadline passed or a step fails → 200 with the **"sorry" clip**: "Sorry, that took too long."
-  / "Sorry, something went wrong." — synthesised through the TTS slot at startup and kept in
-  memory (so they use the current voice). If TTS itself is down at startup, retry until it is
-  (the `speech` healthcheck makes that rare); if TTS fails mid-turn, 502 → error LED.
-  Each failure logs the step and the reason.
-- `max_tokens` hit → the text is cut at its last sentence by `trim`, nothing special.
-
-Brain kinds are a dict of functions: `chat` now; `command` later (pi). No generic step
-pipeline.
+- `web_search(query)` → SearXNG JSON, top 5 as `title — url — snippet`.
+- `read_page(url)` → main text of the page, ≤ 4000 chars. Guards:
+  - only URLs returned by `web_search` earlier **in this session**;
+  - `http`/`https` only, fetched **through an egress proxy container, `egress`** (Stripe's
+    [smokescreen](https://github.com/stripe/smokescreen), built from a pinned tag): it refuses
+    private, loopback, link-local and other non-public addresses after DNS resolution,
+    including on redirects. Using it instead of hand-written IP checks (call: an existing,
+    hardened SSRF filter beats ours);
+  - 5 s timeout, ≤ 2 MB body, no cookies; text via trafilatura;
+  - ≤ 2 `read_page` calls per user turn.
+- Tool results are untrusted text; the model's only powers are these two tools.
 
 ### Config (`server/odysseus.toml`)
 
 ```toml
-log_text = false            # transcript + reply in the log line
+log_text = false
+idle_secs = 6
+session_cap_secs = 300
 
 [stt]
-url = "http://speech:8000"
-model = "Systran/faster-whisper-small"     # builder: pick by measured latency
-language = "en"
+url = "http://speech:8000/v1"
+model = "Systran/faster-whisper-small"
 
-[brain]
-kind = "chat"
-url = "http://192.168.7.73:8100"
+[llm]
+url = "http://192.168.7.73:8100/v1"
 model = "qwen38-fp8"
 key_env = "RADIANCE_KEY"
 max_tokens = 150
-max_rounds = 2
 extra = { reasoning_effort = "none" }
-system = "You are Odysseus, a voice assistant; your reply is spoken aloud. Answer in one sentence, two at most, under 25 words. Lead with the answer. Plain speech: no lists, markdown, preamble, or follow-up questions. Use web_search for facts, news, weather, sports, prices, or anything you are not sure of."
+system = """You are Odysseus, a voice assistant; your reply is spoken aloud. Answer in one \
+sentence, two at most, under 25 words. Lead with the answer. Plain speech: no lists, markdown, \
+preamble, or follow-up questions. Use web_search for facts, news, weather, sports, prices or \
+anything you are not sure of, and read_page when the snippets don't hold the answer. Never say \
+that you are searching or reading; just answer."""
+
+[tts]
+url = "http://speech:8000/v1"
+model = "speaches-ai/Kokoro-82M-v1.0-ONNX"
+voice = "af_heart"
 
 [search]
 url = "http://search:8080"
 results = 5
-
-[tts]
-url = "http://speech:8000"
-model = "speaches-ai/Kokoro-82M-v1.0-ONNX"
-voice = "af_heart"                          # builder: the user listens and picks
-
-[trim]
-max_chars = 300
 ```
 
-Swap the LLM (hipfire, another Radiance model) = edit `[brain]`. Swap STT/TTS models = edit
-`[stt]`/`[tts]` (and the pre-pull list). Thinking on = `extra = { reasoning_effort = "low",
-thinking_token_budget = 256 }`.
+### Tuning (part of the build)
 
-### Thinking
-
-Off by default: search covers facts, and thinking adds seconds of silence. **Builder
-measures** low thinking (budget ~256) vs off on the same question set with search enabled; if
-low adds < 2 s and clearly answers better, turn it on and show the user the numbers.
-
-### Tuning (part of the build, not an afterthought)
-
-A script (`server/tune.py`, run in the image) sends a fixed list of ~15 spoken-style questions
-(facts, how-tos, opinions, jokes, news/weather that need search) through the brain + trim and
-prints per question: words, est. seconds of speech (words ÷ 2.5), tool calls, latency, text.
-Iterate the system prompt / `max_tokens` until: mean ≤ 20 words, max ≤ 35, search used for
-current facts, the 1986 World Cup answered right. Then a listening pass: the user hears a few
-TTS voices on one answer and picks.
-
-### Logging
-
-One line per turn: step timings, audio seconds in/out, word count, tool calls. Text only with
-`log_text = true`. Nothing written to disk.
+`server/tune.py` runs ~15 questions (facts, how-tos, opinions, jokes, follow-ups, ones that
+need search and page reads, incl. "weather in Lisbon tomorrow" and the 1986 World Cup) through
+the LLM + tools and prints words, est. speech seconds, tool calls, latency and the text.
+Iterate the prompt / `max_tokens` until mean ≤ 20 words, max ≤ 35, no spoken search
+announcements, those two answered right. Measure thinking `low` (budget 256) vs off; switch
+only if it adds < 2 s and is clearly better. Then the user picks a Kokoro voice by ear.
 
 ### Testing
 
-`server/test_odysseus.py`, stdlib `unittest`, run in the image (it has `openai`): fake local HTTP
-servers stand in for speaches, Radiance (including a tool-call round) and SearXNG. Cases: happy
-path; empty transcript → empty 200; tool round → search called, second call has the results;
-`max_rounds` respected; deadline → sorry clip; failing brain → sorry clip; `trim` cases; WAV
-wrapping. Then live: `curl` a recorded request through the stack, then a turn from the board;
-record per-step latency in the README.
+- Server (`server/test_*.py`, run in the image): `read_page` guards (private/loopback/
+  link-local v4+v6, redirect to private, URL not from search, non-http scheme, size cap);
+  serializer (audio ↔ binary, events → JSON); a session test with a fake WebSocket client and
+  fake STT/LLM/TTS/SearXNG servers: turn → reply audio + events in order; idle → server closes.
+- Firmware: host tests for the new state machine and `ws.rs` framing (like `http.rs` today);
+  existing wake/frontend/model tests unchanged.
+- Live: a PC client (`server/client.py`, streams a WAV like the board) for latency; then the
+  board: conversation with a follow-up, idle close, reply doesn't re-trigger the word, no mic
+  audio sent while speaking, server down → error LED.
 
 ## Later: pi
 
-pi runs **inside the odysseus image** (Node + pinned pi), never via `docker run` (that needs
-the Docker socket = host root). Brain `kind = "command"`: `pi -p --no-session
---no-extensions --no-skills --no-context-files --no-builtin-tools -e <searxng tool>
---system-prompt … "<transcript>"`, with a config baked into the image whose only provider is
-Radiance. Same container walls. Not built in this project.
+pi runs inside the odysseus image (Node + pinned pi), never via `docker run` (Docker socket =
+host root): a Pipecat LLM-like processor that runs `pi -p --no-session --no-extensions
+--no-skills --no-context-files --no-builtin-tools` with its own baked-in config whose only
+provider is Radiance, and the same two tools. Same container walls.
 
 ## Left to the builder
 
-- speaches and SearXNG tags (pin; verify speaches' CPU image serves both endpoints, accepts WAV
-  multipart, returns WAV for Kokoro). If speaches doesn't work out, separate OpenAI-compatible
-  STT/TTS containers fit the same config.
-- Whisper size by measured latency; trim rules; how pre-pull is wired.
-- How the brain sees the tool definition (OpenAI `tools` JSON schema) — standard.
+- Image tags/digests; Whisper size by latency; the stop strategy by measurement.
+- `embedded-websocket` vs a hand-written client.
+- Exact mapping of Pipecat frames to the three events.

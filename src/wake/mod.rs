@@ -2,6 +2,8 @@
 
 pub mod frontend;
 mod frontend_tables;
+pub mod detect;
+pub mod listen;
 pub mod model;
 
 /// microWakeWord's pretrained speech detector (Apache-2.0, esphome/micro-wake-word-models).

@@ -21,3 +21,7 @@ serve *args:
 # Stub server tests
 test-server:
     cd server && python3 -m unittest test_stub
+
+# Host tests for src/lib.rs
+test *args:
+    scripts/host-test.sh {{args}}

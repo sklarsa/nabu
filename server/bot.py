@@ -1,0 +1,232 @@
+"""odysseus conversation server: one Pipecat pipeline per WebSocket session (docs/api.md).
+
+Device sends mic audio (16 kHz s16le mono) as binary frames; we send reply audio the same
+way, plus JSON events: listening (your turn), thinking (turn over, working), speaking."""
+import asyncio
+import json
+import os
+import sys
+import tomllib
+
+import uvicorn
+from fastapi import FastAPI, WebSocket
+from loguru import logger
+from pipecat.adapters.schemas.tools_schema import ToolsSchema
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame, EndFrame,
+                                   Frame, InputAudioRawFrame, OutputAudioRawFrame, TTSSpeakFrame)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import PipelineRunner
+from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (LLMContextAggregatorPair,
+                                                                   LLMUserAggregatorParams)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.services.llm_service import FunctionCallParams
+from pipecat.services.openai import tts as openai_tts
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.openai.stt import OpenAISTTService
+from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPIWebsocketTransport
+from pipecat.turns.user_mute.always_user_mute_strategy import AlwaysUserMuteStrategy
+from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
+
+from tools import Tools
+
+RATE = 16000
+SORRY = "Sorry, something went wrong."
+
+
+def load_config(path: str) -> dict:
+    with open(path, "rb") as f:
+        c = tomllib.load(f)
+    c["llm"]["key"] = os.environ[c["llm"]["key_env"]]
+    return c
+
+
+def setup_logging(log_text: bool, sink=sys.stderr):
+    """Pipecat logs transcripts and replies at DEBUG: shown only when log_text is on."""
+    logger.remove()
+    logger.add(sink, level="DEBUG" if log_text else "INFO")
+
+
+class DeviceSerializer(FrameSerializer):
+    """Binary frames both ways are raw PCM; nothing else goes over the wire here."""
+
+    async def serialize(self, frame: Frame):
+        return frame.audio if isinstance(frame, OutputAudioRawFrame) else None
+
+    async def deserialize(self, data):
+        if isinstance(data, bytes):
+            return InputAudioRawFrame(audio=data, sample_rate=RATE, num_channels=1)
+        return None
+
+
+def event_for(frame: Frame) -> dict | None:
+    if isinstance(frame, BotStartedSpeakingFrame):
+        return {"type": "speaking"}
+    if isinstance(frame, BotStoppedSpeakingFrame):
+        return {"type": "listening"}
+    return None
+
+
+class Events(FrameProcessor):
+    """Last in the pipeline: turns the output transport's bot-speaking frames into events."""
+
+    def __init__(self, send):
+        super().__init__()
+        self._send = send
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if (e := event_for(frame)) is not None:
+            await self._send(e)
+        await self.push_frame(frame, direction)
+
+
+async def run_session(ws: WebSocket, cfg: dict):
+    async def send(event: dict):
+        try:
+            await ws.send_text(json.dumps(event))
+        except Exception:
+            pass  # socket already gone; the pipeline is ending
+
+    transport = FastAPIWebsocketTransport(ws, FastAPIWebsocketParams(
+        audio_in_enabled=True, audio_out_enabled=True,
+        audio_in_sample_rate=RATE, audio_out_sample_rate=RATE,
+        serializer=DeviceSerializer(), session_timeout=cfg["session_cap_secs"]))
+
+    stt = OpenAISTTService(api_key="none", base_url=cfg["stt"]["url"], model=cfg["stt"]["model"])
+    L = cfg["llm"]
+    llm = OpenAILLMService(api_key=L["key"], base_url=L["url"], settings=OpenAILLMService.Settings(
+        model=L["model"], max_tokens=L["max_tokens"], extra=dict(L.get("extra", {}))))
+    # Pipecat checks voices against OpenAI's list; speaches serves others (e.g. Kokoro's).
+    openai_tts.VALID_VOICES.setdefault(cfg["tts"]["voice"], cfg["tts"]["voice"])
+    tts = OpenAITTSService(api_key="none", base_url=cfg["tts"]["url"], model=cfg["tts"]["model"],
+                           voice=cfg["tts"]["voice"], text_filters=[MarkdownTextFilter()])
+
+    S = cfg["search"]
+    tools = Tools(S["url"], S.get("proxy"), S.get("results", 5))
+    log_text = cfg.get("log_text", False)
+
+    async def web_search(params: FunctionCallParams, query: str):
+        """Search the web. Returns title, URL and snippet for the top results.
+
+        Args:
+            query: what to search for.
+        """
+        if log_text:
+            logger.info(f"web_search {query!r}")
+        try:
+            await params.result_callback(await tools.web_search(query))
+        except Exception as e:
+            await params.result_callback(f"failed: {type(e).__name__}")
+
+    async def read_page(params: FunctionCallParams, url: str):
+        """Read the main text of a page that web_search returned.
+
+        Args:
+            url: a URL from a web_search result.
+        """
+        if log_text:
+            logger.info(f"read_page {url}")
+        await params.result_callback(await tools.read_page(url))
+
+    for fn in (web_search, read_page):
+        llm.register_direct_function(fn)
+
+    ctx = LLMContext([{"role": "system", "content": L["system"]}],
+                     tools=ToolsSchema(standard_tools=[web_search, read_page]))
+    agg = LLMContextAggregatorPair(ctx, user_params=LLMUserAggregatorParams(
+        vad_analyzer=SileroVADAnalyzer(),
+        user_mute_strategies=[AlwaysUserMuteStrategy()],
+        user_idle_timeout=cfg["idle_secs"]))
+
+    task = PipelineTask(Pipeline([transport.input(), stt, agg.user(), llm, tts,
+                                  transport.output(), Events(send), agg.assistant()]),
+                        params=PipelineParams(enable_metrics=True))
+    errors = 0
+
+    async def end_if_silent():
+        # Pipecat's idle timer starts only after the bot has spoken; this covers the wake
+        # word followed by nothing.
+        await asyncio.sleep(cfg["idle_secs"])
+        logger.info("nothing said: ending session")
+        await task.queue_frame(EndFrame())
+
+    first_wait = asyncio.create_task(end_if_silent())
+
+    @agg.user().event_handler("on_user_turn_started")
+    async def on_turn_started(_agg, *args):
+        first_wait.cancel()
+
+    @agg.user().event_handler("on_user_turn_stopped")
+    async def on_turn_stopped(_agg, *args):
+        tools.new_turn()
+        await send({"type": "thinking"})
+
+    @agg.user().event_handler("on_user_turn_idle")
+    async def on_idle(_agg, *args):
+        logger.info("idle: ending session")
+        await task.queue_frame(EndFrame())
+
+    @agg.assistant().event_handler("on_assistant_turn_stopped")
+    async def on_assistant_done(_agg, *args):
+        nonlocal errors
+        errors = 0
+
+    @task.event_handler("on_pipeline_error")
+    async def on_error(_task, frame):
+        nonlocal errors
+        errors += 1
+        logger.warning(f"pipeline error {errors}: {frame}")
+        if errors >= 3:
+            await task.queue_frame(EndFrame())
+        else:
+            await task.queue_frame(TTSSpeakFrame(SORRY))
+
+    @transport.event_handler("on_session_timeout")
+    async def on_cap(_t, _ws):
+        logger.info("session cap: ending session")
+        await task.queue_frame(EndFrame())
+
+    await send({"type": "listening"})
+    try:
+        await PipelineRunner(handle_sigint=False).run(task)
+    finally:
+        first_wait.cancel()
+
+
+def make_app(cfg: dict) -> FastAPI:
+    app = FastAPI()
+    current: dict = {}
+
+    @app.websocket("/session")
+    async def session(ws: WebSocket):
+        await ws.accept()
+        old = current.pop("task", None)
+        if old:  # one session at a time: the newest wins
+            old.cancel()
+        current["task"] = me = asyncio.current_task()
+        logger.info("session open")
+        try:
+            await run_session(ws, cfg)
+        except asyncio.CancelledError:
+            logger.info("session replaced")
+        finally:
+            if current.get("task") is me:
+                current.pop("task")
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            logger.info("session closed")
+
+    return app
+
+
+if __name__ == "__main__":
+    cfg = load_config(sys.argv[1] if len(sys.argv) > 1 else "/app/odysseus.toml")
+    setup_logging(cfg.get("log_text", False))
+    uvicorn.run(make_app(cfg), host="0.0.0.0", port=8080)

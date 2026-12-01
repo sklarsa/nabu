@@ -1,0 +1,30 @@
+# odysseus server config (docs/superpowers/specs/2026-12-01-server-design.md). Restart to apply.
+log_text = false
+idle_secs = 6
+session_cap_secs = 300
+
+[stt]
+url = "http://speech:8000/v1"
+model = "Systran/faster-whisper-small"
+
+[llm]
+url = "http://192.168.7.73:8100/v1"
+model = "qwen38-fp8"
+key_env = "RADIANCE_KEY"
+max_tokens = 150
+extra = { reasoning_effort = "none" }
+system = """You are Odysseus, a voice assistant; your reply is spoken aloud. Answer in one \
+sentence, two at most, under 25 words. Lead with the answer. Plain speech: no lists, markdown, \
+preamble, or follow-up questions. Use web_search for facts, news, weather, sports, prices or \
+anything you are not sure of, and read_page when the snippets don't hold the answer. Never say \
+that you are searching or reading; just answer."""
+
+[tts]
+url = "http://speech:8000/v1"
+model = "speaches-ai/Kokoro-82M-v1.0-ONNX"
+voice = "af_heart"
+
+[search]
+url = "http://search:8080"
+proxy = "http://egress:4750"
+results = 5

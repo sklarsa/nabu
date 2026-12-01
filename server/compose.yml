@@ -11,6 +11,7 @@ services:
     <<: *hardening
     image: ghcr.io/speaches-ai/speaches@sha256:21e3df06d842fb7802ab470dd77c25f0e8c0d22950e8d8c6ae886e851af53ef8
     volumes: [hf-cache:/home/ubuntu/.cache/huggingface]
+    tmpfs: ["/tmp:exec"]  # phonemizer (Kokoro) copies libespeak-ng.so to a temp dir and loads it
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 5s

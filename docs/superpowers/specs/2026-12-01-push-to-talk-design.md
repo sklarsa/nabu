@@ -1,8 +1,8 @@
-# magi, project 1: push-to-talk device and the turn API
+# odysseus, project 1: push-to-talk device and the turn API
 
 ## Intent
 
-magi is a home voice assistant that keeps everything on the home network. The motives are
+odysseus is a home voice assistant that keeps everything on the home network. The motives are
 **privacy** (no cloud listener, nothing leaves the LAN) and **learning** (build every piece,
 including a self-trained wake word, later).
 
@@ -131,7 +131,7 @@ up. LEDs are derived from (state, error flag), so Error can be lit together with
 - HTTP: hand-written HTTP/1.1 over `embassy-net` TCP (request line, headers, chunked encoder,
   response status/header parser, chunked decoder). No HTTP crate.
 - Build-time settings from the environment, like thermo-feathers: `WIFI_SSID`, `WIFI_PASSWORD`,
-  `MAGI_SERVER` (`ip:port`). A `scripts/env.sh` may load them from a sops file like
+  `ODYSSEUS_SERVER` (`ip:port`). A `scripts/env.sh` may load them from a sops file like
   thermo-feathers' does.
 - Logic that does not touch hardware (chunked encode/decode, response parsing, state machine)
   lives in `src/lib.rs` and runs as host tests (`just test`), the thermo-feathers pattern.

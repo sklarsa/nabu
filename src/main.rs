@@ -35,9 +35,9 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use log::{error, info, warn};
-use magi::audio::{Carry, MAX_TURN_SAMPLES, RATE, mic_frames_to_pcm, pcm_to_stereo};
-use magi::http::{HttpError, LAST_CHUNK, Response, chunk_header, request_head};
-use magi::state::{Event, Machine, State};
+use odysseus::audio::{Carry, MAX_TURN_SAMPLES, RATE, mic_frames_to_pcm, pcm_to_stereo};
+use odysseus::http::{HttpError, LAST_CHUNK, Response, chunk_header, request_head};
+use odysseus::state::{Event, Machine, State};
 
 extern crate alloc;
 
@@ -45,7 +45,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 const SSID: &str = env!("WIFI_SSID");
 const PASSWORD: &str = env!("WIFI_PASSWORD");
-const SERVER: &str = env!("MAGI_SERVER"); // ip:port of the turn server
+const SERVER: &str = env!("ODYSSEUS_SERVER"); // ip:port of the turn server
 
 /// Mic PCM (s16le mono) from the mic task to the turn task, only while RECORDING. 1 s.
 static MIC: Pipe<CriticalSectionRawMutex, 32_000> = Pipe::new();
@@ -136,7 +136,7 @@ async fn main(spawner: Spawner) -> ! {
         .with_dout(p.GPIO16)
         .build();
     let button = Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up));
-    let server: SocketAddrV4 = SERVER.parse().expect("MAGI_SERVER must be ip:port");
+    let server: SocketAddrV4 = SERVER.parse().expect("ODYSSEUS_SERVER must be ip:port");
     spawner.spawn(
         turn_task(Turn {
             stack,

@@ -4,5 +4,5 @@ set -e
 cd "$(dirname "$0")/.."
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
-rustc +stable --edition 2024 --test src/lib.rs -o "$t/magi-tests"
-"$t/magi-tests" "$@"
+rustc +stable --edition 2024 --test src/lib.rs -o "$t/odysseus-tests"
+"$t/odysseus-tests" "$@"

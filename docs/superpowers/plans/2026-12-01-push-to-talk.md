@@ -18,13 +18,13 @@
 - Timeouts: connect 3 s, first reply byte 30 s, reply stalled 5 s.
 - Pins — mic I2S0 RX: BCLK 11, WS 10, DIN 9. Amp I2S1 TX: BCLK 18, WS 17, DOUT 16. Button GPIO 0 (active low, pull-up). LEDs: Ready 13, Recording 12, Processing 15, Playing 14, Error 8.
 - Mic sample = top 16 bits of the left 32-bit slot word (`(u32 >> 16) as i16`); pop whole 8-byte frames only.
-- Build-time env: `WIFI_SSID`, `WIFI_PASSWORD`, `MAGI_SERVER` (`ip:port`).
+- Build-time env: `WIFI_SSID`, `WIFI_PASSWORD`, `ODYSSEUS_SERVER` (`ip:port`).
 - Crate versions as `thermo-feathers/Cargo.toml` (esp-hal ~1.2.2, esp-rtos 0.4.0, esp-radio 1.0.0-beta.1, embassy-net 0.9.1, embassy-executor 0.10.0, embassy-time 0.5.0, static_cell 2.1.1). No HTTP crate.
 - Nothing is persisted on the device. The stub saves audio only with `--save`.
 
 ## Review Focus
 
-1. Server down or `MAGI_SERVER` unreachable when the button is pressed → Error LED, back to Ready within ~3 s, next press works (Task 3 test `connect_fail_sets_error`; Task 6 manual check).
+1. Server down or `ODYSSEUS_SERVER` unreachable when the button is pressed → Error LED, back to Ready within ~3 s, next press works (Task 3 test `connect_fail_sets_error`; Task 6 manual check).
 2. A tap shorter than one audio chunk → a valid turn with an empty or tiny body; server must not 500 (Task 1 test `test_empty_body`).
 3. Reply with an odd byte count or a chunk boundary splitting a sample → no panic; the dangling byte is carried to the next chunk or dropped at the end (Task 2 test `odd_bytes_across_chunks`).
 4. Wi-Fi drops mid-turn → turn fails, Error on, Connecting until DHCP is back, not a hang (Task 3 test `wifi_down_mid_turn`).
@@ -76,14 +76,14 @@ def test_reply_wav_wrong_format_rejected(self): # make_server raises ValueError 
 - Modify: `justfile` (add `test`)
 
 **Interfaces:**
-- Produces (in `magi::http`):
+- Produces (in `odysseus::http`):
   - `fn request_head(host_port: &str, out: &mut [u8]) -> usize` — `POST /turn HTTP/1.1\r\nHost: …\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n`.
   - `fn chunk_header(len: usize, out: &mut [u8; 10]) -> usize` — lowercase hex + `\r\n`; caller writes data then `b"\r\n"`. `const LAST_CHUNK: &[u8] = b"0\r\n\r\n";`
   - `struct Response` (incremental parser): `fn new() -> Self`; `fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Fed, HttpError>` where `Fed { consumed: usize, produced: usize }`, body bytes copied into `out`; `fn status(&self) -> Option<u16>`; `fn done(&self) -> bool`.
   - `enum HttpError { BadStatusLine, HeaderTooLong, BadChunk, NotOk(u16) }`.
 - `src/lib.rs`: `#![cfg_attr(not(test), no_std)] pub mod http; pub mod state; pub mod audio;` (later modules added by Tasks 3–4).
 
-- [ ] **Step 1: Write `scripts/host-test.sh`** — `rustc +stable --edition 2024 --test src/lib.rs -o "$t/magi-tests" && "$t/magi-tests" "$@"` (temp dir, trap cleanup; `+stable` because `rust-toolchain.toml` pins `esp`). `just test` runs it.
+- [ ] **Step 1: Write `scripts/host-test.sh`** — `rustc +stable --edition 2024 --test src/lib.rs -o "$t/odysseus-tests" && "$t/odysseus-tests" "$@"` (temp dir, trap cleanup; `+stable` because `rust-toolchain.toml` pins `esp`). `just test` runs it.
 
 - [ ] **Step 2: Write failing tests** in `src/http.rs` `#[cfg(test)] mod tests`:
 
@@ -112,7 +112,7 @@ def test_reply_wav_wrong_format_rejected(self): # make_server raises ValueError 
 - Modify: `src/lib.rs`
 
 **Interfaces:**
-- Produces (in `magi::state`):
+- Produces (in `odysseus::state`):
   - `enum State { Connecting, Ready, Recording, Processing, Playing }`
   - `enum Event { WifiUp, WifiDown, Pressed, Released, CapReached, ConnectFailed, FirstReplyByte, ReplyDone, TurnFailed }`
   - `struct Machine { pub state: State, pub error: bool }`; `fn new() -> Self` (Connecting, error = true); `fn on(&mut self, e: Event)`.
@@ -145,7 +145,7 @@ def test_reply_wav_wrong_format_rejected(self): # make_server raises ValueError 
 - Modify: `src/lib.rs`
 
 **Interfaces:**
-- Produces (in `magi::audio`):
+- Produces (in `odysseus::audio`):
   - `const RATE: u32 = 16_000; const MAX_TURN_SAMPLES: u32 = 30 * RATE;`
   - `fn mic_frames_to_pcm(frames: &[u8], out: &mut [u8]) -> usize` — each 8-byte frame (L word, R word, LE) → 2 bytes s16le of `(L >> 16)`; `frames.len()` must be a multiple of 8; returns bytes written.
   - `fn pcm_to_stereo(pcm: &[u8], out: &mut [u8]) -> usize` — each s16le sample → 4 bytes (same sample in L and R); ignores a trailing odd byte.
@@ -159,17 +159,17 @@ def test_reply_wav_wrong_format_rejected(self): # make_server raises ValueError 
 
 **Files:**
 - Modify: `Cargo.toml` (deps per Global Constraints; `esp-radio` features `["esp-alloc","esp32s3","unstable","wifi"]` — no `esp-now`), `.cargo/config.toml` (keep runner, add `--monitor`), `src/main.rs` (replace recorder)
-- Create: `scripts/env.sh` (sources `~/export-esp.sh`; if `MAGI_SECRETS` is set, fills `WIFI_SSID`/`WIFI_PASSWORD` via `sops -d --extract`; exports all three; errors if `MAGI_SERVER` unset), `build.rs` (`cargo:rustc-link-arg=-Tlinkall.x`, `rerun-if-env-changed` for the three vars)
+- Create: `scripts/env.sh` (sources `~/export-esp.sh`; if `ODYSSEUS_SECRETS` is set, fills `WIFI_SSID`/`WIFI_PASSWORD` via `sops -d --extract`; exports all three; errors if `ODYSSEUS_SERVER` unset), `build.rs` (`cargo:rustc-link-arg=-Tlinkall.x`, `rerun-if-env-changed` for the three vars)
 - Modify: `justfile` (`flash: . scripts/env.sh && cargo run --release`)
 
 **Interfaces:**
-- Consumes: `magi::state::{Machine, Event, Leds}`.
+- Consumes: `odysseus::state::{Machine, Event, Leds}`.
 - Produces: `static MACHINE: Mutex<CriticalSectionRawMutex, RefCell<Machine>>` and `fn send(e: Event)` (lock, `on`, signal LED task) in `src/main.rs` for Task 6.
 
 - [ ] **Step 1: Port Wi-Fi** from `thermo-feathers/src/bin/gateway.rs`: `esp_alloc::heap_allocator!(size: 73744)`, `esp_rtos::start(timg0.timer0, FROM_CPU_INTR0)`, station `Config`, `WifiController::new`, `embassy_net::new(Interface::station(), dhcpv4, StackResources<3>, seed)`, the `connection` and `net_task` tasks — without ESP-NOW, PSRAM, flash, watchdog, OTA. `connection` sends `WifiDown` on disconnect/failed connect; a task awaiting `stack.wait_config_up()` sends `WifiUp` (and again after each reconnect).
 - [ ] **Step 2: LED task** — owns the five `Output`s, waits on a `Signal`, applies `MACHINE.leds()`.
 - [ ] **Step 3: Log PSRAM size** at boot (`esp_hal::psram` if exposed, else skip with a log line) — the spec's "confirm PSRAM".
-- [ ] **Step 4: Verify** — `just test` still passes; `MAGI_SERVER=x:1 WIFI_SSID=… WIFI_PASSWORD=… just flash`. Expected: Error LED on at boot, then Ready on and Error off once DHCP gives an address (log shows IP). Power the AP off/on or use a wrong password build: Error on, Ready off.
+- [ ] **Step 4: Verify** — `just test` still passes; `ODYSSEUS_SERVER=x:1 WIFI_SSID=… WIFI_PASSWORD=… just flash`. Expected: Error LED on at boot, then Ready on and Error off once DHCP gives an address (log shows IP). Power the AP off/on or use a wrong password build: Error on, Ready off.
 - [ ] **Step 5: Commit** `firmware: wifi bring-up and status LEDs`.
 
 ### Task 6: Firmware turn — button, mic upload, reply playback
@@ -182,12 +182,12 @@ def test_reply_wav_wrong_format_rejected(self): # make_server raises ValueError 
 
 - [ ] **Step 1: `turn` task** owning: button `Input` (GPIO 0, pull-up, debounced 20 ms), mic I2S0 RX stream (as the recorder does today), amp I2S1 TX (`Data16Channel16`, stereo, as the beep test did), a `TcpSocket` with static rx/tx buffers. Loop:
   1. Ready: pop and discard mic frames; on press `send(Pressed)`.
-  2. Connect to `MAGI_SERVER` (3 s) — fail → `send(ConnectFailed)`, back to 1.
+  2. Connect to `ODYSSEUS_SERVER` (3 s) — fail → `send(ConnectFailed)`, back to 1.
   3. Write `request_head`; while held and samples < `MAX_TURN_SAMPLES`: pop whole frames → `mic_frames_to_pcm` → one chunk per pop. Released → `send(Released)`; cap → `send(CapReached)`. Write `LAST_CHUNK`.
   4. Read with `Response::feed` (first byte 30 s, then 5 s stall timeout). First body byte → `send(FirstReplyByte)`; start the amp TX transfer once ≥100 ms (6400 stereo bytes) is queued; feed body through `Carry` + `pcm_to_stereo`. EOF → `finish_eof`.
   5. Done → let the amp buffer drain, stop the TX transfer (amp auto-mutes), `send(ReplyDone)`. Any error/timeout → `send(TurnFailed)`. Close the socket.
   Keep the mic RX stream running throughout and discard while not recording, so it never overruns.
-- [ ] **Step 2: Verify happy path** — `just serve` on the LAN host; flash with `MAGI_SERVER=<host>:8080`. Hold BOOT, say "testing one two three", release. Expected: Recording LED while held, Processing briefly, Playing while your voice plays back, Ready after. Stub logs bytes ≈ 32 000 × seconds held.
+- [ ] **Step 2: Verify happy path** — `just serve` on the LAN host; flash with `ODYSSEUS_SERVER=<host>:8080`. Hold BOOT, say "testing one two three", release. Expected: Recording LED while held, Processing briefly, Playing while your voice plays back, Ready after. Stub logs bytes ≈ 32 000 × seconds held.
 - [ ] **Step 3: Verify Review Focus** — (1) stop the stub, press: Error + Ready within ~3 s, restart stub, next turn clears Error. (2) quick tap: valid turn, near-silent reply. (4) power-cycle the AP mid-turn: Error, Connecting, recovers. (5) hold 30 s: cap ends the turn at 30 s, full 30 s echo plays without gaps. Also `just serve --reply some16k.wav` plays that file.
 - [ ] **Step 4: Commit** `firmware: push-to-talk turn`.
 

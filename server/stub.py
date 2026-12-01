@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stub magi server: implements POST /turn (docs/api.md) by echoing the request audio,
+"""Stub odysseus server: implements POST /turn (docs/api.md) by echoing the request audio,
 or replying with a fixed WAV. Saves nothing unless --save is given."""
 import argparse
 import os
@@ -80,5 +80,5 @@ if __name__ == "__main__":
     if a.save:
         os.makedirs(a.save, exist_ok=True)
     srv = make_server(a.port, a.save, a.reply)
-    print(f"magi stub on :{a.port}", "(echo)" if not a.reply else f"(reply {a.reply})", flush=True)
+    print(f"odysseus stub on :{a.port}", "(echo)" if not a.reply else f"(reply {a.reply})", flush=True)
     srv.serve_forever()

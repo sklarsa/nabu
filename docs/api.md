@@ -1,6 +1,6 @@
 # Turn API
 
-The only contract between a magi device and its server. Anything that implements it can be the
+The only contract between a odysseus device and its server. Anything that implements it can be the
 server. It runs on the home LAN: no TLS, no auth.
 
 ## Request

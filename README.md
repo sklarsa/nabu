@@ -92,6 +92,25 @@ search, ~5.5 s with two. `server/tune.py` checks answer length and tool use for 
 `server/client.py` plays the board against the server. `log_text = true` puts transcripts and
 replies in the log.
 
+## Debugging audio
+
+Off unless set at flash time (`just flash` with these exported):
+
+- `ODYSSEUS_TELEMETRY=<ip>:9000`: every 20 ms the board posts a row to QuestDB's HTTP `/write`
+  (table `odysseus`): state, reply bytes received, peak and biggest sample step of what was
+  played (`out_*`) and of what the mic heard (`mic_*`), least audio queued for the amp, underruns,
+  and USB voltage if a 10k/10k divider from USB to GND feeds pin 5 (`vbus_*`, mV).
+- `ODYSSEUS_TAP=<ip>:<port>`: the board streams the exact samples it plays to `<port>` and the
+  mic, while the amp plays, to `<port>+1`. `python3 scripts/tap.py <port> <dir>` (one per port)
+  saves a WAV per reply.
+- `cargo build --release --features selftest` (with telemetry and tap): at boot, plays
+  `tap/clip.raw` (s16le 16 kHz mono) 24 times, starting and stopping the amp as a reply does.
+  `python3 scripts/score.py tap/<run>/mic` scores each round from the mic recording.
+
+That is how the crackle was found: with 16-bit I2S slots (a 512 kHz bit clock) about one
+playback start in three left the amp sounding quiet and gritty for the whole reply; 32-bit slots
+(64 bit clocks per sample) played 24 of 24 rounds clean.
+
 Design: [server](docs/superpowers/specs/2026-12-01-server-design.md),
 [push-to-talk](docs/superpowers/specs/2026-12-01-push-to-talk-design.md),
 [wake word](docs/superpowers/specs/2026-12-01-wake-word-design.md).

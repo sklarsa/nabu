@@ -4,4 +4,5 @@
 pub mod state;
 pub mod audio;
 pub mod wake;
+pub mod telemetry;
 pub mod ws;

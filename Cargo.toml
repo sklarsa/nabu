@@ -29,3 +29,7 @@ codegen-units = 1
 debug         = 2
 lto           = "fat"
 opt-level     = "s"
+
+[features]
+# Debug: plays tap/clip.raw in a loop at boot (see Session::self_test). Needs ODYSSEUS_TELEMETRY.
+selftest = []

@@ -1,6 +1,8 @@
 //! Sample formats: INMP441 I2S frames in, the API's s16le mono, and stereo frames for the amp.
 
 pub const RATE: u32 = 16_000;
+/// Bytes per amp frame: two 32-bit slots (64 bit clocks per sample, the amp's usual ratio).
+pub const FRAME: usize = 8;
 
 /// Mic I2S frames (8 bytes: left then right 32-bit LE slot word) to s16le mono: the top 16 bits
 /// of the left word. `frames.len()` must be a multiple of 8. Returns bytes written.
@@ -12,14 +14,13 @@ pub fn mic_frames_to_pcm(frames: &[u8], out: &mut [u8]) -> usize {
     frames.len() / 4
 }
 
-/// s16le mono to s16le stereo (the sample in both slots). A trailing odd byte is ignored.
-/// Returns bytes written.
+/// s16le mono to amp frames: the sample in the top 16 bits of both 32-bit LE slots. A trailing
+/// odd byte is ignored. Returns bytes written.
 pub fn pcm_to_stereo(pcm: &[u8], out: &mut [u8]) -> usize {
-    for (s, o) in pcm.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
-        o[..2].copy_from_slice(s);
-        o[2..].copy_from_slice(s);
+    for (s, o) in pcm.chunks_exact(2).zip(out.chunks_exact_mut(FRAME)) {
+        o.copy_from_slice(&[0, 0, s[0], s[1], 0, 0, s[0], s[1]]);
     }
-    pcm.len() / 2 * 4
+    pcm.len() / 2 * FRAME
 }
 
 /// Joins samples split across reads: holds a trailing odd byte for the next push.
@@ -47,24 +48,24 @@ impl Carry {
     }
 }
 
-pub const CHIME_AMPLITUDE: i32 = 8000;
+pub const CHIME_AMPLITUDE: i32 = 2830;
 const CHIME_SAMPLES: usize = 150 * RATE as usize / 1000;
-pub const CHIME_BYTES: usize = CHIME_SAMPLES * 4;
+pub const CHIME_BYTES: usize = CHIME_SAMPLES * FRAME;
 
-/// The "I heard you" chime: 150 ms of an 880 Hz triangle wave with 10 ms fades, as stereo
-/// s16le for the amp. Integer math only. Returns bytes written.
+/// The "I heard you" chime: 150 ms of an 880 Hz triangle wave with 10 ms fades, as amp
+/// frames. Integer math only. Returns bytes written.
 pub fn chime(out: &mut [u8]) -> usize {
     const FADE: i32 = 10 * RATE as i32 / 1000;
     const STEP: u32 = (880u64 * (1 << 32) / RATE as u64) as u32; // phase per sample, 2^32 = one cycle
     let mut phase = 0u32;
-    for (i, o) in out[..CHIME_BYTES].chunks_exact_mut(4).enumerate() {
+    for (i, o) in out[..CHIME_BYTES].chunks_exact_mut(FRAME).enumerate() {
         // triangle in -2^15..2^15 from the phase's top 17 bits
         let p = (phase >> 15) as i32; // 0..2^17
         let tri = if p < 1 << 16 { p - (1 << 15) } else { (3 << 15) - p };
         let fade = (i as i32).min(CHIME_SAMPLES as i32 - 1 - i as i32).min(FADE);
         let v = (tri * CHIME_AMPLITUDE >> 15) * fade / FADE;
         let b = (v as i16).to_le_bytes();
-        o.copy_from_slice(&[b[0], b[1], b[0], b[1]]);
+        o.copy_from_slice(&[0, 0, b[0], b[1], 0, 0, b[0], b[1]]);
         phase = phase.wrapping_add(STEP);
     }
     CHIME_BYTES
@@ -84,16 +85,16 @@ mod tests {
 
     #[test]
     fn stereo_duplicates() {
-        let mut out = [0u8; 8];
-        assert_eq!(pcm_to_stereo(&[1, 2, 3, 4], &mut out), 8);
-        assert_eq!(out, [1, 2, 1, 2, 3, 4, 3, 4]);
+        let mut out = [0u8; 16];
+        assert_eq!(pcm_to_stereo(&[1, 2, 3, 4], &mut out), 16);
+        assert_eq!(out, [0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 3, 4, 0, 0, 3, 4]);
     }
 
     #[test]
     fn stereo_ignores_odd_tail() {
-        let mut out = [0u8; 8];
-        assert_eq!(pcm_to_stereo(&[1, 2, 3], &mut out), 4);
-        assert_eq!(&out[..4], [1, 2, 1, 2]);
+        let mut out = [0u8; 16];
+        assert_eq!(pcm_to_stereo(&[1, 2, 3], &mut out), 8);
+        assert_eq!(&out[..8], [0, 0, 1, 2, 0, 0, 1, 2]);
     }
 
     #[test]
@@ -112,8 +113,9 @@ mod tests {
     #[test]
     fn chime_length_and_fades() {
         let mut out = [0u8; CHIME_BYTES];
-        assert_eq!(chime(&mut out), 150 * RATE as usize / 1000 * 4);
-        let s: Vec<i16> = out.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(chime(&mut out), 150 * RATE as usize / 1000 * FRAME);
+        assert!(out.chunks_exact(4).all(|w| w[..2] == [0, 0]), "low halves of the slots");
+        let s: Vec<i16> = out.chunks_exact(4).map(|c| i16::from_le_bytes([c[2], c[3]])).collect();
         assert_eq!(&s[..2], [0, 0]);
         assert_eq!(&s[s.len() - 2..], [0, 0]);
         assert!(s.chunks_exact(2).all(|lr| lr[0] == lr[1]), "stereo slots differ");

@@ -33,7 +33,7 @@ Adafruit ESP32-S3 Feather (5477, 4 MB flash / 2 MB PSRAM), on USB power.
 | MAX98357A GAIN, SD | unconnected |
 | Speaker (4 Ω, 3 W) | amp + / − |
 
-Status LEDs, each through 330 Ω to GND:
+Status LEDs, each through 150 Ω to GND:
 
 | LED | Pin | On when |
 |---|---|---|

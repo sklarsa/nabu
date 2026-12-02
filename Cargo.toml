@@ -1,5 +1,5 @@
 [package]
-name = "odysseus"
+name = "nabu"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
@@ -31,5 +31,5 @@ lto           = "fat"
 opt-level     = "s"
 
 [features]
-# Debug: plays tap/clip.raw in a loop at boot (see Session::self_test). Needs ODYSSEUS_TELEMETRY.
+# Debug: plays tap/clip.raw in a loop at boot (see Session::self_test). Needs NABU_TELEMETRY.
 selftest = []

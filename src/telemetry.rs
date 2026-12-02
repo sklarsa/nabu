@@ -1,4 +1,4 @@
-//! Debug telemetry (only built in with ODYSSEUS_TELEMETRY): 20 ms windows of supply voltage,
+//! Debug telemetry (only built in with NABU_TELEMETRY): 20 ms windows of supply voltage,
 //! playback and mic stats, sent to QuestDB as line protocol. For chasing speaker crackle:
 //! `out_jump` is the biggest sample-to-sample step in what was played (a click in the data),
 //! `mic_jump` the same in what the mic heard (a click in the air).
@@ -82,11 +82,11 @@ impl Window {
         w
     }
 
-    /// One line-protocol row (table `odysseus`). Returns bytes written, 0 if `out` is too small.
+    /// One line-protocol row (table `nabu`). Returns bytes written, 0 if `out` is too small.
     pub fn line(&self, state: impl core::fmt::Debug, ts_ns: u64, out: &mut [u8]) -> usize {
         let mut w = Buf { out, n: 0 };
         let mut row = || -> core::fmt::Result {
-            write!(w, "odysseus,state={state:?} rx={}i,underruns={}i,out_peak={}i,out_jump={}i,mic_peak={}i,mic_jump={}i",
+            write!(w, "nabu,state={state:?} rx={}i,underruns={}i,out_peak={}i,out_jump={}i,mic_peak={}i,mic_jump={}i",
                    self.rx, self.underruns, self.out.peak, self.out.jump, self.mic.peak, self.mic.jump)?;
             if let Some(avg) = self.vbus_sum.checked_div(self.vbus_n) {
                 write!(w, ",vbus_min={}i,vbus_max={}i,vbus_avg={avg}i", self.vbus_min, self.vbus_max)?;
@@ -163,7 +163,7 @@ mod tests {
         let mut w = Window::new();
         let mut out = [0u8; 256];
         let n = w.line(State::Ready, 7, &mut out);
-        assert_eq!(&out[..n], b"odysseus,state=Ready rx=0i,underruns=0i,out_peak=0i,out_jump=0i,mic_peak=0i,mic_jump=0i 7\n");
+        assert_eq!(&out[..n], b"nabu,state=Ready rx=0i,underruns=0i,out_peak=0i,out_jump=0i,mic_peak=0i,mic_jump=0i 7\n");
         w.vbus(5000);
         w.vbus(4900);
         w.dma(9000);

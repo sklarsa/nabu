@@ -1,5 +1,5 @@
 //! The device's state, a sticky error flag beside it, and the LEDs both imply (design:
-//! docs/superpowers/specs/2026-12-01-server-design.md, Firmware changes).
+//! docs/api.md).
 
 pub use crate::wake::listen::Mode;
 

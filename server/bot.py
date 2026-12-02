@@ -1,4 +1,4 @@
-"""odysseus conversation server: one Pipecat pipeline per WebSocket session (docs/api.md).
+"""nabu conversation server: one Pipecat pipeline per WebSocket session (docs/api.md).
 
 Device sends mic audio (16 kHz s16le mono) as binary frames; we send reply audio the same
 way, plus JSON events: listening (your turn), thinking (turn over, working), speaking."""
@@ -298,6 +298,6 @@ def make_app(cfg: dict) -> FastAPI:
 
 
 if __name__ == "__main__":
-    cfg = load_config(sys.argv[1] if len(sys.argv) > 1 else "/app/odysseus.toml")
+    cfg = load_config(sys.argv[1] if len(sys.argv) > 1 else "/app/nabu.toml")
     setup_logging(cfg.get("log_text", False))
     uvicorn.run(make_app(cfg), host="0.0.0.0", port=8080)

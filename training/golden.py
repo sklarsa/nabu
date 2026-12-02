@@ -3,7 +3,7 @@
 frontend      piper says a phrase -> tests/data/frontend_in.s16 and the reference frontend's
               frames -> tests/data/frontend_out.u16
 model NAME    frontend_out.u16 -> that model's int8 input -> tflite-micro, chunk by chunk
-              -> NAME_in.i8 / NAME_out.u8 (in tests/data, or models/odysseus for the user's model)
+              -> NAME_in.i8 / NAME_out.u8 (in tests/data)
 
 Never feeds the user's voice: all audio here is synthetic.
 """
@@ -20,7 +20,7 @@ from scipy.signal import resample_poly
 
 DATA = Path("tests/data")
 PIPER_MODEL = "/opt/piper/models/en_US-libritts_r-medium.pt"
-PHRASE = "Okay Nabu. Odysseus, what's the weather?"
+PHRASE = "Okay Nabu. What's the weather like tomorrow?"
 SCALE = 0.0390625  # pymicro-features' float = uint16 * SCALE, exactly (5/128)
 
 
@@ -76,7 +76,7 @@ def to_int8(u: np.ndarray, scale: float, zero_point: int) -> np.ndarray:
 def model(name: str) -> None:
     from tflite_micro.python.tflite_micro import runtime
 
-    out_dir = Path("models/odysseus") if name == "odysseus" else DATA
+    out_dir = DATA
     tfl = Path(f"models/{name}/{name}.tflite")
     interp = runtime.Interpreter.from_file(str(tfl))
     det = interp.get_input_details(0)

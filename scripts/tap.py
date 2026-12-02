@@ -1,4 +1,4 @@
-"""Receives the board's played samples (ODYSSEUS_TAP builds) and saves one WAV per reply:
+"""Receives the board's played samples (NABU_TAP builds) and saves one WAV per reply:
 a pause of over 0.5 s starts a new file.  python3 scripts/tap.py [port] [dir]"""
 import socket, sys, time, wave
 from pathlib import Path

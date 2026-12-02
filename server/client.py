@@ -2,7 +2,7 @@
 one session at real time, mutes while the reply plays, then stays silent until the server
 closes. Prints events with timestamps and saves the replies.
 
-  docker compose -f server/compose.yml run --rm odysseus python client.py "q1" "q2" ...
+  docker compose -f server/compose.yml run --rm nabu python client.py "q1" "q2" ...
   (no questions: say nothing, to check the idle close)"""
 import asyncio
 import audioop  # stdlib until 3.13; this image is 3.12
@@ -77,4 +77,4 @@ async def main(questions, url):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1:], "ws://odysseus:8080/session"))
+    asyncio.run(main(sys.argv[1:], "ws://nabu:8080/session"))

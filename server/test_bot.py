@@ -52,7 +52,7 @@ class EventTest(unittest.TestCase):
 class ConfigTest(unittest.TestCase):
     def test_config_loads(self):
         os.environ["RADIANCE_KEY"] = "k"
-        c = load_config("/app/odysseus.toml")
+        c = load_config("/app/nabu.toml")
         self.assertEqual((c["idle_secs"], c["session_cap_secs"]), (6, 300))
         self.assertEqual(c["llm"]["key"], "k")
         self.assertEqual(c["llm"]["extra"],

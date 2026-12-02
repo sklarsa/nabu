@@ -25,7 +25,7 @@ from tflite.BuiltinOperator import BuiltinOperator as B
 from tflite.TensorType import TensorType as T
 
 OPS = {v: k for k, v in B.__dict__.items() if not k.startswith("_")}
-LUT_BIN = "/tmp/odysseus_lut"
+LUT_BIN = "/tmp/nabu_lut"
 TFLM = "/opt/tflm/tensorflow/lite/micro/kernels/internal"
 ACT_NONE, ACT_RELU = 0, 1
 

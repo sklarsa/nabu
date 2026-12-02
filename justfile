@@ -16,8 +16,8 @@ down:
 
 # Server tests, inside the bot image
 server-test:
-    docker compose -f server/compose.yml build odysseus
-    docker compose -f server/compose.yml run --rm --no-deps odysseus python -m unittest discover -s /app
+    docker compose -f server/compose.yml build nabu
+    docker compose -f server/compose.yml run --rm --no-deps nabu python -m unittest discover -s /app
 
 logs *args:
     docker compose -f server/compose.yml logs -f {{args}}
@@ -32,12 +32,12 @@ monitor:
 
 # Build the training image (Docker)
 train-image:
-    docker build -t odysseus-train training
+    docker build -t nabu-train training
 
 # Run a command inside the training image, repo mounted at /repo
 [positional-arguments]
 train-run *args:
-    docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v "$PWD":/repo -w /repo odysseus-train "$@"
+    docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v "$PWD":/repo -w /repo nabu-train "$@"
 
 # Regenerate frontend tables, reference vectors and model exports (in the training image)
 golden:

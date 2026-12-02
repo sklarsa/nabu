@@ -1,6 +1,6 @@
 """Answer-length and tool-use check for the bot's LLM settings, text only (no audio).
 
-  docker compose -f server/compose.yml run --rm odysseus python tune.py [odysseus.toml]
+  docker compose -f server/compose.yml run --rm nabu python tune.py [nabu.toml]
 
 Same model, prompt, extra fields and tools as bot.py; prints per question: words, est. speech
 seconds (words / 2.5), tool calls, latency, answer."""
@@ -78,4 +78,4 @@ async def main(path):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "/app/odysseus.toml"))
+    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "/app/nabu.toml"))

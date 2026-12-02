@@ -1,6 +1,6 @@
 # Session API
 
-The only contract between an odysseus device and its server. Anything that implements it can
+The only contract between an nabu device and its server. Anything that implements it can
 be the server. It runs on the home LAN: no TLS, no auth.
 
 ## Session
@@ -52,5 +52,5 @@ Both directions: **16 kHz, signed 16-bit little-endian, mono, no header.** Fixed
 `server/client.py` plays the device against a running server:
 
 ```sh
-docker compose -f server/compose.yml run --rm odysseus python client.py "who won the 1986 world cup" "who was their captain"
+docker compose -f server/compose.yml run --rm nabu python client.py "who won the 1986 world cup" "who was their captain"
 ```

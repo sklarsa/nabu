@@ -1,4 +1,4 @@
-# odysseus server stack. Radiance (the LLM) runs separately on this host.
+# nabu server stack. Radiance (the LLM) runs separately on this host.
 x-hardening: &hardening
   read_only: true
   cap_drop: [ALL]
@@ -41,7 +41,7 @@ services:
     <<: *hardening
     build: egress
 
-  odysseus:
+  nabu:
     <<: *hardening
     build: .
     depends_on:
@@ -49,7 +49,7 @@ services:
       search: {condition: service_started}
       egress: {condition: service_started}
     env_file: .env
-    volumes: [./odysseus.toml:/app/odysseus.toml:ro]
+    volumes: [./nabu.toml:/app/nabu.toml:ro]
     ports: ["8080:8080"]
 
 volumes:

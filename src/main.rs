@@ -39,13 +39,13 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use log::{error, info, warn};
-use odysseus::audio::{CHIME_BYTES, Carry, FRAME, RATE, mic_frames_to_pcm, pcm_to_stereo};
-use odysseus::state::{Event, Machine, State};
-use odysseus::telemetry::{Window, parse_clock};
-use odysseus::wake::listen::Listener;
-use odysseus::wake::model::Interp;
-use odysseus::wake::word;
-use odysseus::ws::{Msg, Op, Parser, WsError, check_handshake, frame_header, handshake_request};
+use nabu::audio::{CHIME_BYTES, Carry, FRAME, RATE, mic_frames_to_pcm, pcm_to_stereo};
+use nabu::state::{Event, Machine, State};
+use nabu::telemetry::{Window, parse_clock};
+use nabu::wake::listen::Listener;
+use nabu::wake::model::Interp;
+use nabu::wake::word;
+use nabu::ws::{Msg, Op, Parser, WsError, check_handshake, frame_header, handshake_request};
 use static_cell::ConstStaticCell;
 
 extern crate alloc;
@@ -54,11 +54,11 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 const SSID: &str = env!("WIFI_SSID");
 const PASSWORD: &str = env!("WIFI_PASSWORD");
-const SERVER: &str = env!("ODYSSEUS_SERVER"); // ip:port of the session server
+const SERVER: &str = env!("NABU_SERVER"); // ip:port of the session server
 /// ip:port of a QuestDB HTTP endpoint: debug telemetry (see telemetry.rs). Unset: none.
-const TELEMETRY: Option<&str> = option_env!("ODYSSEUS_TELEMETRY");
+const TELEMETRY: Option<&str> = option_env!("NABU_TELEMETRY");
 /// ip:port of a TCP listener that gets the exact s16le mono samples played (debug). Unset: none.
-const TAP: Option<&str> = option_env!("ODYSSEUS_TAP");
+const TAP: Option<&str> = option_env!("NABU_TAP");
 
 /// Mic PCM (s16le mono) from the mic task to the session task, only while capturing. 1 s.
 static MIC: Pipe<CriticalSectionRawMutex, 32_000> = Pipe::new();
@@ -132,14 +132,14 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(net_task(runner).unwrap());
     spawner.spawn(link_task(stack).unwrap());
     if let Some(addr) = TELEMETRY {
-        let to: SocketAddrV4 = addr.parse().expect("ODYSSEUS_TELEMETRY must be ip:port");
+        let to: SocketAddrV4 = addr.parse().expect("NABU_TELEMETRY must be ip:port");
         spawner.spawn(vbus_task(p.ADC1, p.GPIO5).unwrap());
         spawner.spawn(window_task().unwrap());
         spawner.spawn(post_task(stack, to).unwrap());
         info!("telemetry to {addr}");
     }
     if let Some(addr) = TAP {
-        let to: SocketAddrV4 = addr.parse().expect("ODYSSEUS_TAP must be ip:port");
+        let to: SocketAddrV4 = addr.parse().expect("NABU_TAP must be ip:port");
         spawner.spawn(tap_task(stack, to, &TAPPED, &TAP_UP).unwrap());
         // the mic while the amp plays, to the next port: what the speaker really sounded like
         let mic_to = SocketAddrV4::new(*to.ip(), to.port() + 1);
@@ -172,7 +172,7 @@ async fn main(spawner: Spawner) -> ! {
     let listener = Listener::new(Interp::new(&word::MODEL, WORD_ARENA.take()));
     info!("wake word: {}", word::WAKE_WORD);
     spawner.spawn(mic_task(mic, mic_buf, listener).unwrap());
-    let server: SocketAddrV4 = SERVER.parse().expect("ODYSSEUS_SERVER must be ip:port");
+    let server: SocketAddrV4 = SERVER.parse().expect("NABU_SERVER must be ip:port");
     spawner.spawn(
         session_task(Session {
             stack,
@@ -365,7 +365,7 @@ async fn wait_button(b: &Input<'static>, down: bool) {
 /// The wake chime. The machine is Opening, so the listener is off and nothing is captured.
 async fn play_chime(amp: I2sTx<'static, Blocking>, buf: DmaTxStreamBuf) -> (I2sTx<'static, Blocking>, DmaTxStreamBuf) {
     let mut pcm = [0u8; CHIME_BYTES];
-    let n = odysseus::audio::chime(&mut pcm);
+    let n = nabu::audio::chime(&mut pcm);
     let mut player = Player::new(amp, buf);
     player.play(&pcm[..n]).await;
     player.drain().await

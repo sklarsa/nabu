@@ -1,14 +1,11 @@
-//! Mic samples in, events out: the frontend always runs; the wake model listens for the word
-//! in `Word` mode, the speech detector watches for the request in `Speech` mode.
+//! Mic samples in, "heard the word" out: the frontend always runs; the wake model listens in
+//! `Word` mode. (Where speech starts and ends is the server's job: docs/api.md.)
 
-use super::detect::{Detector, Edge, Speech};
+use super::detect::Detector;
 use super::frontend::{to_int8, Frontend, CHANNELS};
 pub use super::model::Interp;
 
-const RATE: usize = 16_000;
-/// No speech this long after entering `Speech` mode → `Timeout`.
-pub const WAIT_SAMPLES: usize = 5 * RATE;
-/// Refractory and warm-up of the word detector, and the speech end's hangover.
+/// Refractory and warm-up of the word detector.
 const SECOND_MS: usize = 1000;
 const MAX_FRAMES: usize = 4;
 
@@ -16,112 +13,63 @@ const MAX_FRAMES: usize = 4;
 pub enum Mode {
     Off,
     Word,
-    Speech,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Heard {
-    Word,
-    SpeechStart,
-    SpeechEnd,
-    Timeout,
 }
 
 pub struct Listener {
     frontend: Frontend,
     wake: Interp,
-    vad: Interp,
     word: Detector,
-    speech: Speech,
     mode: Mode,
     frames: [[u16; CHANNELS]; MAX_FRAMES],
     n_frames: usize,
-    /// Samples spent in `Speech` mode with no speech yet; None once speech started.
-    waiting: Option<usize>,
 }
 
 impl Listener {
-    pub fn new(wake: Interp, vad: Interp) -> Self {
-        let (w, v) = (wake.model(), vad.model());
-        assert_eq!(w.input_frames, v.input_frames, "models step at different rates");
+    pub fn new(wake: Interp) -> Self {
+        let w = wake.model();
         assert!(w.input_frames <= MAX_FRAMES);
-        let steps = |ms: usize| ms / (10 * w.input_frames);
+        let steps = SECOND_MS / (10 * w.input_frames);
         Listener {
             frontend: Frontend::new(),
-            word: Detector::new(w.cutoff, w.window, steps(SECOND_MS), steps(SECOND_MS)),
-            speech: Speech::new(v.cutoff, v.window, steps(SECOND_MS)),
+            word: Detector::new(w.cutoff, w.window, steps, steps),
             wake,
-            vad,
             mode: Mode::Off,
             frames: [[0; CHANNELS]; MAX_FRAMES],
             n_frames: 0,
-            waiting: None,
         }
     }
 
-    pub fn push(&mut self, mode: Mode, sample: i16) -> Option<Heard> {
+    /// True when this sample completes the wake word.
+    pub fn push(&mut self, mode: Mode, sample: i16) -> bool {
         if mode != self.mode {
             self.enter(mode);
         }
-        let mut heard = None;
-        if let Some(n) = self.waiting.as_mut() {
-            *n += 1;
-            if *n >= WAIT_SAMPLES {
-                self.waiting = None;
-                heard = Some(Heard::Timeout);
-            }
+        let Some(frame) = self.frontend.push(sample) else { return false };
+        if mode == Mode::Off {
+            return false;
         }
-        let Some(frame) = self.frontend.push(sample) else { return heard };
         self.frames[self.n_frames] = frame;
         self.n_frames += 1;
-        let model = match mode {
-            Mode::Off => {
-                self.n_frames = 0;
-                return heard;
-            }
-            Mode::Word => &mut self.wake,
-            Mode::Speech => &mut self.vad,
-        };
-        let m = model.model();
+        let m = self.wake.model();
         if self.n_frames < m.input_frames {
-            return heard;
+            return false;
         }
         self.n_frames = 0;
         let mut input = [0i8; MAX_FRAMES * CHANNELS];
         for (q, &f) in input.iter_mut().zip(self.frames.iter().flatten()) {
             *q = to_int8(f, m.input_scale, m.input_zero_point);
         }
-        let p = model.invoke(&input[..m.input_frames * CHANNELS]);
-        match mode {
-            Mode::Word => self.word.push(p).then_some(Heard::Word).or(heard),
-            _ => match self.speech.push(p) {
-                Some(Edge::Start) if self.waiting.is_some() => {
-                    self.waiting = None;
-                    Some(Heard::SpeechStart)
-                }
-                Some(Edge::Start) => heard,
-                Some(Edge::End) => Some(Heard::SpeechEnd),
-                None => heard,
-            },
-        }
+        let p = self.wake.invoke(&input[..m.input_frames * CHANNELS]);
+        self.word.push(p)
     }
 
-    /// A fresh start for the new mode: its model's stream, detector and timers.
+    /// Entering `Word` starts the model's stream and the detector afresh (with its warm-up).
     fn enter(&mut self, mode: Mode) {
         self.mode = mode;
         self.n_frames = 0;
-        self.waiting = None;
-        match mode {
-            Mode::Off => {}
-            Mode::Word => {
-                self.wake.reset();
-                self.word.reset();
-            }
-            Mode::Speech => {
-                self.vad.reset();
-                self.speech.reset();
-                self.waiting = Some(0);
-            }
+        if mode == Mode::Word {
+            self.wake.reset();
+            self.word.reset();
         }
     }
 }
@@ -131,17 +79,16 @@ mod tests {
     use super::*;
     use crate::wake::model::Model;
 
-    fn interp(m: &'static Model) -> Interp {
-        Interp::new(m, Box::leak(vec![0u8; m.arena].into_boxed_slice()))
-    }
+    const RATE: usize = 16_000;
 
     fn listener() -> Listener {
-        Listener::new(interp(&crate::wake::okay_nabu::MODEL), interp(&crate::wake::vad::MODEL))
+        let m: &'static Model = &crate::wake::okay_nabu::MODEL;
+        Listener::new(Interp::new(m, Box::leak(vec![0u8; m.arena].into_boxed_slice())))
     }
 
-    /// Runs `samples` in `mode`; each event with the sample index it came at.
-    fn run(l: &mut Listener, mode: Mode, samples: impl Iterator<Item = i16>) -> Vec<(usize, Heard)> {
-        samples.enumerate().filter_map(|(i, s)| l.push(mode, s).map(|h| (i, h))).collect()
+    /// Runs `samples` in `mode`; the sample indexes where the word was heard.
+    fn run(l: &mut Listener, mode: Mode, samples: impl Iterator<Item = i16>) -> Vec<usize> {
+        samples.enumerate().filter_map(|(i, s)| l.push(mode, s).then_some(i)).collect()
     }
 
     fn phrase() -> impl Iterator<Item = i16> {
@@ -156,47 +103,28 @@ mod tests {
     fn hears_the_word() {
         let mut l = listener();
         // past the warm-up first: the phrase opens with "Okay Nabu"
-        let got = run(&mut l, Mode::Word, silence(1.5).chain(phrase()));
-        assert_eq!(got.iter().filter(|(_, h)| *h == Heard::Word).count(), 1, "{got:?}");
+        assert_eq!(run(&mut l, Mode::Word, silence(1.5).chain(phrase())).len(), 1);
     }
 
     #[test]
     fn word_ignored_during_warmup() {
         let mut l = listener();
         let repeated = core::iter::repeat_n(phrase().collect::<Vec<_>>(), 3).flatten();
-        let got = run(&mut l, Mode::Word, repeated);
-        assert!(got.iter().all(|&(i, _)| i >= RATE), "{got:?}");
-    }
-
-    #[test]
-    fn speech_times_out_after_5_s() {
-        let mut l = listener();
-        assert_eq!(run(&mut l, Mode::Speech, silence(6.0)), [(80_000 - 1, Heard::Timeout)]);
-    }
-
-    #[test]
-    fn speech_starts_and_ends() {
-        let mut l = listener();
-        let got: Vec<Heard> = run(&mut l, Mode::Speech, silence(0.5).chain(phrase()).chain(silence(2.0)))
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        assert_eq!(got.first(), Some(&Heard::SpeechStart), "{got:?}");
-        assert_eq!(got.last(), Some(&Heard::SpeechEnd), "{got:?}");
-        assert!(!got.contains(&Heard::Timeout));
-    }
-
-    #[test]
-    fn mode_change_restarts_timeout() {
-        let mut l = listener();
-        run(&mut l, Mode::Speech, silence(4.0));
-        run(&mut l, Mode::Off, silence(0.1));
-        assert_eq!(run(&mut l, Mode::Speech, silence(4.0)), []);
+        assert!(run(&mut l, Mode::Word, repeated).iter().all(|&i| i >= RATE));
     }
 
     #[test]
     fn off_hears_nothing() {
         let mut l = listener();
-        assert!(run(&mut l, Mode::Off, silence(1.5).chain(phrase()).chain(silence(6.0))).is_empty());
+        assert!(run(&mut l, Mode::Off, silence(1.5).chain(phrase())).is_empty());
+    }
+
+    #[test]
+    fn back_to_word_warms_up_again() {
+        let mut l = listener();
+        run(&mut l, Mode::Word, silence(1.5));
+        run(&mut l, Mode::Off, silence(0.1));
+        // the phrase's word lands inside the fresh warm-up: not heard
+        assert!(run(&mut l, Mode::Word, phrase()).iter().all(|&i| i >= RATE));
     }
 }

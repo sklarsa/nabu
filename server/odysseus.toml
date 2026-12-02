@@ -1,0 +1,36 @@
+# odysseus server config (docs/superpowers/specs/2026-12-01-server-design.md). Restart to apply.
+log_text = false
+timezone = "America/New_York"
+idle_secs = 6
+reply_secs = 15  # a turn with no reply by then gives the turn back (worst seen: 5.5 s, two searches)
+session_cap_secs = 300
+
+[stt]
+url = "http://speech:8000/v1"
+model = "Systran/faster-whisper-small"
+
+[llm]
+url = "http://192.168.7.73:8100/v1"
+model = "qwen38-fp8"
+key_env = "RADIANCE_KEY"
+max_tokens = 400  # includes up to 192 thinking tokens
+extra = { extra_body = { reasoning_effort = "low", thinking_token_budget = 192 } }  # unknown to the OpenAI client: send in the body
+system = """You are Odysseus, a voice assistant; your reply is spoken aloud. It is {now}. \
+Your memory of facts is unreliable and out of date. Before answering any factual question \
+(who, what, when, where, how much, how many, results, records, dates, times, prices, weather, \
+news, people), call web_search and answer only from the results; call read_page when the \
+snippets don't hold the answer. Answer from your own knowledge only for jokes, opinions, advice \
+and general explanations. Never mention searching or reading. Reply with at most 25 words: one \
+sentence, two at most. Lead with the answer. For recipes and how-tos give just the gist. Plain \
+speech: no lists, markdown, preamble, or follow-up questions."""
+
+[tts]
+url = "http://speech:8000/v1"
+model = "speaches-ai/Kokoro-82M-v1.0-ONNX"
+voice = "af_heart"
+volume = 0.5  # reply loudness, 0..1: the speaker distorts near full scale
+
+[search]
+url = "http://search:8080"
+proxy = "http://egress:4750"
+results = 5

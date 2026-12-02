@@ -3,3 +3,5 @@ target/
 __pycache__/
 training/data/
 models/odysseus/
+server/.env
+tap/

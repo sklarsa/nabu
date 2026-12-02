@@ -1,0 +1,150 @@
+import asyncio
+import os
+import unittest
+
+from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
+                                   InputAudioRawFrame, OutputAudioRawFrame, TextFrame)
+
+from bot import DeviceSerializer, Turns, encode_event, event_for, load_config, setup_logging, system_prompt
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from loguru import logger
+
+
+class SerializerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_binary_in_is_16k_mono_audio(self):
+        f = await DeviceSerializer().deserialize(b"\x01\x00\x02\x00")
+        self.assertIsInstance(f, InputAudioRawFrame)
+        self.assertEqual((f.audio, f.sample_rate, f.num_channels), (b"\x01\x00\x02\x00", 16000, 1))
+
+    async def test_text_in_ignored(self):
+        self.assertIsNone(await DeviceSerializer().deserialize('{"type":"x"}'))
+
+    async def test_audio_out_is_raw_bytes(self):
+        f = OutputAudioRawFrame(audio=b"\x07\x00", sample_rate=16000, num_channels=1)
+        self.assertEqual(await DeviceSerializer().serialize(f), b"\x07\x00")
+
+    async def test_volume_scales_audio_out(self):
+        f = OutputAudioRawFrame(audio=(1000).to_bytes(2, "little", signed=True)
+                                + (-30000).to_bytes(2, "little", signed=True), sample_rate=16000, num_channels=1)
+        out = await DeviceSerializer(volume=0.5).serialize(f)
+        self.assertEqual(out, (500).to_bytes(2, "little", signed=True) + (-15000).to_bytes(2, "little", signed=True))
+
+    async def test_other_frames_not_sent(self):
+        self.assertIsNone(await DeviceSerializer().serialize(TextFrame("hi")))
+
+
+class EventTest(unittest.TestCase):
+    def test_bot_started_is_speaking(self):
+        self.assertEqual(event_for(BotStartedSpeakingFrame()), {"type": "speaking"})
+
+    def test_bot_stopped_is_listening(self):
+        self.assertEqual(event_for(BotStoppedSpeakingFrame()), {"type": "listening"})
+
+    def test_events_are_compact_json(self):
+        # the board matches `"type":"` byte for byte (docs/api.md)
+        self.assertEqual(encode_event({"type": "listening"}), '{"type":"listening"}')
+
+    def test_others_none(self):
+        self.assertIsNone(event_for(TextFrame("x")))
+
+
+class ConfigTest(unittest.TestCase):
+    def test_config_loads(self):
+        os.environ["RADIANCE_KEY"] = "k"
+        c = load_config("/app/odysseus.toml")
+        self.assertEqual((c["idle_secs"], c["session_cap_secs"]), (6, 300))
+        self.assertEqual(c["llm"]["key"], "k")
+        self.assertEqual(c["llm"]["extra"],
+                         {"extra_body": {"reasoning_effort": "low", "thinking_token_budget": 192}})
+        self.assertIn("web_search", c["llm"]["system"])
+
+
+class PromptTest(unittest.TestCase):
+    def test_now_filled_in_local_time(self):
+        cfg = {"timezone": "America/New_York", "llm": {"system": "It is {now}. Be brief."}}
+        now = datetime(2026, 12, 1, 21, 5, tzinfo=ZoneInfo("UTC"))
+        self.assertEqual(system_prompt(cfg, now),
+                         "It is Tuesday, December 1, 2026, 4:05 PM (America/New_York). Be brief.")
+
+
+class LoggingTest(unittest.TestCase):
+    def capture(self, log_text):
+        out = []
+        setup_logging(log_text, sink=out.append)
+        logger.debug("Transcription: [secret]")
+        logger.info("session open")
+        return "".join(out)
+
+    def test_debug_text_hidden_by_default(self):
+        out = self.capture(False)
+        self.assertNotIn("secret", out)
+        self.assertIn("session open", out)
+
+    def test_debug_text_shown_with_log_text(self):
+        self.assertIn("secret", self.capture(True))
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TurnsTest(unittest.IsolatedAsyncioTestCase):
+    """Session timers the device depends on: close when nothing is said, and never leave the
+    device in Thinking when a turn produces no reply."""
+
+    def turns(self):
+        self.events, self.ended = [], 0
+
+        async def send(e):
+            self.events.append(e["type"])
+
+        async def end():
+            self.ended += 1
+
+        return Turns(send, end, idle_secs=0.05, reply_secs=0.1)
+
+    async def test_silence_after_open_ends(self):
+        t = self.turns()
+        t.opened()
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 1)
+
+    async def test_speech_cancels_idle(self):
+        t = self.turns()
+        t.opened()
+        t.user_started()
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 0)
+
+    async def test_turn_without_reply_gives_turn_back_then_ends(self):
+        t = self.turns()
+        t.opened()
+        t.user_started()
+        await t.user_stopped()
+        await asyncio.sleep(0.12)
+        self.assertEqual(self.events, ["thinking", "listening"])
+        self.assertEqual(self.ended, 0)
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 1)
+
+    async def test_reply_cancels_wait(self):
+        t = self.turns()
+        t.user_started()
+        await t.user_stopped()
+        t.bot_started()
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.events, self.ended), (["thinking"], 0))
+
+    async def test_sorry_once_until_bot_speaks(self):
+        t = self.turns()
+        self.assertEqual([t.error(), t.error(), t.error()], [True, False, False])
+        t.bot_started()
+        self.assertTrue(t.error())
+
+    async def test_closed_cancels_timers(self):
+        t = self.turns()
+        t.opened()
+        t.closed()
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 0)

@@ -2,6 +2,7 @@
 log_text = false
 timezone = "America/New_York"
 idle_secs = 6
+reply_secs = 15  # a turn with no reply by then gives the turn back (worst seen: 5.5 s, two searches)
 session_cap_secs = 300
 
 [stt]

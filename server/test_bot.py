@@ -1,10 +1,11 @@
+import asyncio
 import os
 import unittest
 
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
                                    InputAudioRawFrame, OutputAudioRawFrame, TextFrame)
 
-from bot import DeviceSerializer, encode_event, event_for, load_config, setup_logging, system_prompt
+from bot import DeviceSerializer, Turns, encode_event, event_for, load_config, setup_logging, system_prompt
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from loguru import logger
@@ -86,3 +87,64 @@ class LoggingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TurnsTest(unittest.IsolatedAsyncioTestCase):
+    """Session timers the device depends on: close when nothing is said, and never leave the
+    device in Thinking when a turn produces no reply."""
+
+    def turns(self):
+        self.events, self.ended = [], 0
+
+        async def send(e):
+            self.events.append(e["type"])
+
+        async def end():
+            self.ended += 1
+
+        return Turns(send, end, idle_secs=0.05, reply_secs=0.1)
+
+    async def test_silence_after_open_ends(self):
+        t = self.turns()
+        t.opened()
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 1)
+
+    async def test_speech_cancels_idle(self):
+        t = self.turns()
+        t.opened()
+        t.user_started()
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 0)
+
+    async def test_turn_without_reply_gives_turn_back_then_ends(self):
+        t = self.turns()
+        t.opened()
+        t.user_started()
+        await t.user_stopped()
+        await asyncio.sleep(0.12)
+        self.assertEqual(self.events, ["thinking", "listening"])
+        self.assertEqual(self.ended, 0)
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 1)
+
+    async def test_reply_cancels_wait(self):
+        t = self.turns()
+        t.user_started()
+        await t.user_stopped()
+        t.bot_started()
+        await asyncio.sleep(0.2)
+        self.assertEqual((self.events, self.ended), (["thinking"], 0))
+
+    async def test_sorry_once_until_bot_speaks(self):
+        t = self.turns()
+        self.assertEqual([t.error(), t.error(), t.error()], [True, False, False])
+        t.bot_started()
+        self.assertTrue(t.error())
+
+    async def test_closed_cancels_timers(self):
+        t = self.turns()
+        t.opened()
+        t.closed()
+        await asyncio.sleep(0.08)
+        self.assertEqual(self.ended, 0)

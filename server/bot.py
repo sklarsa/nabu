@@ -96,15 +96,75 @@ def encode_event(event: dict) -> str:
     return json.dumps(event, separators=(",", ":"))
 
 
+class Turns:
+    """The session timers the device relies on. Pipecat's own idle timer starts only once the
+    bot has spoken, so these cover the rest: nothing said after opening (or after a turn that
+    got no reply) ends the session after `idle_secs`; a turn that gets no reply within
+    `reply_secs` gives the turn back (`listening`), so the device never sits in Thinking.
+    `error()` allows one spoken apology until the bot next speaks (a broken TTS would
+    otherwise apologise in a loop)."""
+
+    def __init__(self, send, end, idle_secs: float, reply_secs: float):
+        self._send, self._end = send, end
+        self._idle_secs, self._reply_secs = idle_secs, reply_secs
+        self._idle = self._reply = None
+        self._sorry = False
+
+    def opened(self):
+        self._arm_idle()
+
+    def user_started(self):
+        self._cancel()
+
+    async def user_stopped(self):
+        self._cancel()
+        await self._send({"type": "thinking"})
+        self._reply = asyncio.create_task(self._no_reply())
+
+    def bot_started(self):
+        self._cancel()
+        self._sorry = False
+
+    def error(self) -> bool:
+        first, self._sorry = not self._sorry, True
+        return first
+
+    def closed(self):
+        self._cancel()
+
+    def _arm_idle(self):
+        self._idle = asyncio.create_task(self._after_idle())
+
+    def _cancel(self):
+        for t in (self._idle, self._reply):
+            if t and t is not asyncio.current_task():
+                t.cancel()
+        self._idle = self._reply = None
+
+    async def _after_idle(self):
+        await asyncio.sleep(self._idle_secs)
+        logger.info("nothing said: ending session")
+        await self._end()
+
+    async def _no_reply(self):
+        await asyncio.sleep(self._reply_secs)
+        logger.info("turn got no reply: giving the turn back")
+        await self._send({"type": "listening"})
+        self._reply = None
+        self._arm_idle()
+
+
 class Events(FrameProcessor):
     """Last in the pipeline: turns the output transport's bot-speaking frames into events."""
 
-    def __init__(self, send):
+    def __init__(self, send, turns: "Turns"):
         super().__init__()
-        self._send = send
+        self._send, self._turns = send, turns
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._turns.bot_started()
         if (e := event_for(frame)) is not None:
             await self._send(e)
         await self.push_frame(frame, direction)
@@ -168,27 +228,22 @@ async def run_session(ws: WebSocket, cfg: dict):
         user_mute_strategies=[AlwaysUserMuteStrategy()],
         user_idle_timeout=cfg["idle_secs"]))
 
-    task = PipelineTask(Pipeline([transport.input(), stt, agg.user(), llm, tts,
-                                  transport.output(), Events(send), agg.assistant()]),
-                        params=PipelineParams(enable_metrics=True))
-
-    async def end_if_silent():
-        # Pipecat's idle timer starts only after the bot has spoken; this covers the wake
-        # word followed by nothing.
-        await asyncio.sleep(cfg["idle_secs"])
-        logger.info("nothing said: ending session")
+    async def end():
         await task.queue_frame(EndFrame())
 
-    first_wait = asyncio.create_task(end_if_silent())
+    turns = Turns(send, end, cfg["idle_secs"], cfg.get("reply_secs", 15))
+    task = PipelineTask(Pipeline([transport.input(), stt, agg.user(), llm, tts,
+                                  transport.output(), Events(send, turns), agg.assistant()]),
+                        params=PipelineParams(enable_metrics=True))
 
     @agg.user().event_handler("on_user_turn_started")
     async def on_turn_started(_agg, *args):
-        first_wait.cancel()
+        turns.user_started()
 
     @agg.user().event_handler("on_user_turn_stopped")
     async def on_turn_stopped(_agg, *args):
         tools.new_turn()
-        await send({"type": "thinking"})
+        await turns.user_stopped()
 
     @agg.user().event_handler("on_user_turn_idle")
     async def on_idle(_agg, *args):
@@ -198,7 +253,8 @@ async def run_session(ws: WebSocket, cfg: dict):
     @task.event_handler("on_pipeline_error")
     async def on_error(_task, frame):
         logger.warning(f"pipeline error: {frame}")
-        await task.queue_frame(TTSSpeakFrame(SORRY))
+        if turns.error():
+            await task.queue_frame(TTSSpeakFrame(SORRY))
 
     @transport.event_handler("on_session_timeout")
     async def on_cap(_t, _ws):
@@ -206,10 +262,11 @@ async def run_session(ws: WebSocket, cfg: dict):
         await task.queue_frame(EndFrame())
 
     await send({"type": "listening"})
+    turns.opened()
     try:
         await PipelineRunner(handle_sigint=False).run(task)
     finally:
-        first_wait.cancel()
+        turns.closed()
 
 
 def make_app(cfg: dict) -> FastAPI:

@@ -1,0 +1,45 @@
+# Radiance (LLM, speech in, speech out) for the nabu server, from Radiance's deploy/compose/tp2.yaml.
+# One process, one port (8100): the chat model on card 0, Qwen3-ASR and Breeze-TTS-2 on card 1
+# (radiance.yaml). Settings and the API key come from .env beside this file (.env.example).
+#
+#   docker compose -f radiance/compose.yml up -d     start (comes back after a reboot)
+#   docker compose -f radiance/compose.yml logs -f   follow the log
+name: radiance
+configs:
+  radiance:
+    file: ./radiance.yaml
+
+services:
+  radiance:
+    image: stilldeadcode/radiance:2.4.1
+    container_name: radiance
+    restart: unless-stopped
+    init: true
+    network_mode: host
+    user: "1000:1000"
+    devices: [/dev/kfd, /dev/dri]
+    group_add:
+      - "${RENDER_GID:?set RENDER_GID in .env}"
+      - "${VIDEO_GID:?set VIDEO_GID in .env}"
+    environment:
+      RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
+    # Docker's default seccomp profile blocks the ROCm runtime's NUMA calls (Radiance's own default).
+    security_opt: [seccomp=unconfined]
+    ulimits:
+      memlock: -1
+    volumes:
+      - /mnt/local/cluster/models/radiance:/models:ro
+    configs:
+      - source: radiance
+        target: /etc/radiance/radiance.yaml
+    command: --config /etc/radiance/radiance.yaml
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "busybox", "wget", "-q", "-O", "/dev/null", "http://192.168.7.73:8100/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15m
+    logging:
+      driver: json-file
+      options: {max-size: 100m, max-file: "5"}

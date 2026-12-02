@@ -3,6 +3,7 @@
 Device sends mic audio (16 kHz s16le mono) as binary frames; we send reply audio the same
 way, plus JSON events: listening (your turn), thinking (turn over, working), speaking."""
 import asyncio
+import functools
 import json
 import os
 import sys
@@ -44,7 +45,9 @@ SORRY = "Sorry, something went wrong."
 def load_config(path: str) -> dict:
     with open(path, "rb") as f:
         c = tomllib.load(f)
-    c["llm"]["key"] = os.environ[c["llm"]["key_env"]]
+    for part in ("stt", "llm", "tts"):  # a service behind an API key names its variable
+        if "key_env" in c.get(part, {}):
+            c[part]["key"] = os.environ[c[part]["key_env"]]
     return c
 
 
@@ -170,6 +173,20 @@ class Events(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+def make_tts(T: dict) -> OpenAITTSService:
+    # Pipecat checks voices against OpenAI's list; other servers have their own (or, like
+    # Breeze-TTS-2, none: the voice is described in `instructions`).
+    openai_tts.VALID_VOICES.setdefault(T["voice"], T["voice"])
+    tts = OpenAITTSService(api_key=T.get("key", "none"), base_url=T["url"],
+                           text_filters=[MarkdownTextFilter()],
+                           settings=OpenAITTSService.Settings(model=T["model"], voice=T["voice"],
+                                                              instructions=T.get("instructions")))
+    if "extra" in T:  # fields Pipecat doesn't send, e.g. Radiance's stream_format = "audio"
+        speech = tts._client.audio.speech.with_streaming_response
+        speech.create = functools.partial(speech.create, extra_body=dict(T["extra"]))
+    return tts
+
+
 async def run_session(ws: WebSocket, cfg: dict):
     async def send(event: dict):
         try:
@@ -182,14 +199,13 @@ async def run_session(ws: WebSocket, cfg: dict):
         audio_in_sample_rate=RATE, audio_out_sample_rate=RATE,
         serializer=DeviceSerializer(cfg["tts"].get("volume", 1.0)), session_timeout=cfg["session_cap_secs"]))
 
-    stt = OpenAISTTService(api_key="none", base_url=cfg["stt"]["url"], model=cfg["stt"]["model"])
+    S_, T = cfg["stt"], cfg["tts"]
+    stt = OpenAISTTService(api_key=S_.get("key", "none"), base_url=S_["url"], model=S_["model"],
+                           settings=OpenAISTTService.Settings(prompt=S_["prompt"]) if "prompt" in S_ else None)
     L = cfg["llm"]
     llm = OpenAILLMService(api_key=L["key"], base_url=L["url"], settings=OpenAILLMService.Settings(
         model=L["model"], max_tokens=L["max_tokens"], extra=dict(L.get("extra", {}))))
-    # Pipecat checks voices against OpenAI's list; speaches serves others (e.g. Kokoro's).
-    openai_tts.VALID_VOICES.setdefault(cfg["tts"]["voice"], cfg["tts"]["voice"])
-    tts = OpenAITTSService(api_key="none", base_url=cfg["tts"]["url"], model=cfg["tts"]["model"],
-                           voice=cfg["tts"]["voice"], text_filters=[MarkdownTextFilter()])
+    tts = make_tts(T)
 
     S = cfg["search"]
     tools = Tools(S["url"], S.get("proxy"), S.get("results", 5))

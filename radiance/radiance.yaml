@@ -1,0 +1,38 @@
+# Radiance fleet for nabu (docs/MULTIMODEL.md in Radiance): one port, models picked by `model`.
+# Card 0: the chat model alone. Card 1: speech to text and text to speech, both kept loaded.
+#
+#   RADIANCE_API_KEY=x radiance --config radiance.yaml --check     validates it
+server:
+  host: "192.168.7.73"   # tailscale serve holds :8100 on its own addresses
+  port: 8100
+  api-key-env: RADIANCE_API_KEY
+cards: [0, 1]
+memory:
+  gpu-headroom-mib: 160
+scheduler:
+  load-timeout: 600s
+models:
+  # Qwen3.8-27B IQ5R-V4 (5.4 bpw, DFlash2 drafter, vision) on card 0. `qwen38-fp8` keeps the
+  # name the old two-card deployment served.
+  qwen3.8-27b:
+    model: /models/qwen3.8-27b-iq5r-v4.rad
+    aliases: ["qwen38-fp8", "default", "chat"]
+    pin: true
+    tp: 1
+    cards: [0]
+    max-num-seqs: 8
+    max-model-len: 200000
+    kv-cache-dtype: i8
+  # Qwen3-ASR 1.7B bf16, the checkpoint directory as Qwen ships it: /v1/audio/transcriptions.
+  qwen3-asr:
+    model: /models/qwen3-asr-1.7b
+    tp: 1
+    cards: [1]
+    pin: true
+    max-num-seqs: 4
+  # Breeze-TTS-2 bf16: /v1/audio/speech, 24 kHz.
+  breeze-tts2:
+    model: /models/breeze-tts2-bf16.rad
+    tp: 1
+    cards: [1]
+    pin: true

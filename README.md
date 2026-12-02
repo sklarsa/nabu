@@ -28,13 +28,15 @@ without lighting the error LED; the Error LED is also lit while Wi-Fi first conn
 | job | model | runs on |
 |---|---|---|
 | Wake word | microWakeWord `okay_nabu` (int8) | the board, ~8 % of its CPU |
-| Speech → text | `Systran/faster-whisper-small` | `speech` container, CPU |
-| Answers | Qwen3.8-27B FP8 (`qwen38-fp8`), thinking on with a 192-token budget | Radiance, run separately (GPU), `192.168.7.73:8100` |
-| Text → speech | Kokoro-82M (ONNX), voice `af_heart` | `speech` container, CPU |
+| Speech → text | Qwen3-ASR 1.7B (`qwen3-asr`) | Radiance, GPU 1 |
+| Answers | Qwen3.8-27B IQ5R-V4 (`qwen38-fp8` alias), thinking on with a 192-token budget | Radiance, GPU 0 |
+| Text → speech | Breeze-TTS-2 (`breeze-tts2`), streamed; the voice is described in `instructions` | Radiance, GPU 1 |
 | End of your turn | Silero VAD + Pipecat smart-turn v3 | `nabu` container, CPU |
 
 Each server-side model is a URL + name in `server/nabu.toml`: edit, then
-`docker compose -f server/compose.yml restart nabu`.
+`docker compose -f server/compose.yml restart nabu`. The three GPU models share one Radiance
+process at `192.168.7.73:8100` (see [Radiance](#radiance)); Whisper and Kokoro still run on CPU in
+the `speech` container as a fallback (`nabu.toml` shows how to switch back).
 
 The wake word runs on a no_std Rust port of TensorFlow Lite Micro's audio frontend and int8
 kernels (`src/wake/`), checked bit for bit against the reference implementations by
@@ -92,7 +94,7 @@ variables. Settings are compiled in: a new server address means reflashing.
 | container | what | notes |
 |---|---|---|
 | `nabu` | Pipecat bot behind FastAPI, `:8080` | `server/bot.py`, `server/nabu.toml` |
-| `speech` | [speaches](https://github.com/speaches-ai/speaches): faster-whisper-small + Kokoro, CPU | models downloaded on start; patched to clamp Kokoro's output |
+| `speech` | [speaches](https://github.com/speaches-ai/speaches): faster-whisper-small + Kokoro, CPU | fallback, unused by default; patched to clamp Kokoro's output |
 | `search` | [SearXNG](https://github.com/searxng/searxng) | the model's `web_search` |
 | `egress` | [smokescreen](https://github.com/stripe/smokescreen) | `read_page` fetches go through it; refuses LAN/private addresses |
 
@@ -105,6 +107,27 @@ Tuning knobs in `server/nabu.toml`: the system prompt (answers stay under ~25 wo
 reply by then hands the turn back), `log_text` (transcripts and replies in the log).
 `server/tune.py` checks answer length and tool use for a prompt; `server/client.py` plays the
 board against the server.
+
+## Radiance
+
+`radiance/` runs [Radiance](https://codeberg.org/StillDeadcode/radiance) 2.4.1 on the GPU host:
+one process on port 8100 serving all three GPU models (`radiance/radiance.yaml`). Card 0 holds
+the chat model alone; card 1 holds speech to text and text to speech. All three stay loaded.
+
+```sh
+cp radiance/.env.example radiance/.env   # the API key (server/.env's RADIANCE_KEY) and GPU group ids
+docker compose -f radiance/compose.yml up -d
+```
+
+Models live in the btrfs subvolume `/mnt/local/cluster/models/radiance`, mounted read-only:
+`qwen3.8-27b-iq5r-v4.rad`, `qwen3-asr-1.7b/` (the Hugging Face checkout) and
+`breeze-tts2-bf16.rad`. Notes from setting it up:
+
+- It binds to `192.168.7.73`, not every address: Tailscale already holds 8100 on its own.
+- This Qwen build takes an `i8` KV cache, not `fp8`.
+- Breeze streams only when asked (`stream_format = "audio"`, sent through `extra` in
+  `[tts]`): ~0.2 s to first audio, against ~3 s for the whole clip otherwise.
+- Gemma 4 31B (EXL3 4.07 bpw) needs ~36.9 GB on one card and doesn't fit.
 
 ## Debugging audio
 

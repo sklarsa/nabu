@@ -5,7 +5,7 @@ import unittest
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame,
                                    InputAudioRawFrame, OutputAudioRawFrame, TextFrame)
 
-from bot import DeviceSerializer, Turns, encode_event, event_for, load_config, setup_logging, system_prompt
+from bot import DeviceSerializer, Turns, make_tts, encode_event, event_for, load_config, setup_logging, system_prompt
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from loguru import logger
@@ -58,6 +58,16 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(c["llm"]["extra"],
                          {"extra_body": {"reasoning_effort": "low", "thinking_token_budget": 192}})
         self.assertIn("web_search", c["llm"]["system"])
+
+    def test_any_section_can_name_its_key(self):
+        import tempfile
+        os.environ["SPEECH_KEY"] = "s"
+        os.environ["RADIANCE_KEY"] = "k"
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
+            f.write('[stt]\nkey_env = "SPEECH_KEY"\n[llm]\nkey_env = "RADIANCE_KEY"\n[tts]\nurl = "x"\n')
+        c = load_config(f.name)
+        self.assertEqual((c["stt"]["key"], c["llm"]["key"]), ("s", "k"))
+        self.assertNotIn("key", c["tts"])
 
 
 class PromptTest(unittest.TestCase):
@@ -148,3 +158,22 @@ class TurnsTest(unittest.IsolatedAsyncioTestCase):
         t.closed()
         await asyncio.sleep(0.08)
         self.assertEqual(self.ended, 0)
+
+
+class TtsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_extra_fields_reach_the_speech_request(self):
+        import json
+        import httpx
+        sent = []
+
+        def server(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\0\0" * 480)
+
+        tts = make_tts({"url": "http://tts/v1", "model": "breeze-tts2", "voice": "default",
+                        "instructions": "calm", "extra": {"stream_format": "audio"}})
+        tts._client._client = httpx.AsyncClient(transport=httpx.MockTransport(server))
+        tts._sample_rate = 24000
+        [f async for f in tts.run_tts("Hello.", "c1")]
+        self.assertEqual(sent[0]["stream_format"], "audio")
+        self.assertEqual(sent[0]["instructions"], "calm")

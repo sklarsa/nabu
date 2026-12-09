@@ -50,6 +50,8 @@ services:
       egress: {condition: service_started}
     env_file: .env
     volumes: [./nabu.toml:/app/nabu.toml:ro]
+    # Private overrides (nabu.local.toml, plugins/, MCP sidecars) go in a gitignored
+    # server/compose.override.yml or a separate private repo compose file (see docs/plugins.md).
     ports: ["8080:8080"]
 
 volumes:

@@ -14,7 +14,7 @@ from openai import AsyncOpenAI
 from datetime import datetime, timezone
 
 from bot import load_config, system_prompt
-from tools import Tools
+from plugins import build_registry
 
 QUESTIONS = [
     ["Who won the 1986 World Cup?", "Who was their captain?"],
@@ -33,19 +33,13 @@ QUESTIONS = [
     ["How tall is the Eiffel Tower?"],
 ]
 
-SCHEMA = [
-    {"type": "function", "function": {"name": "web_search", "description": "Search the web. Returns title, URL and snippet for the top results.",
-     "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "what to search for."}}, "required": ["query"]}}},
-    {"type": "function", "function": {"name": "read_page", "description": "Read the main text of a page that web_search returned.",
-     "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "a URL from a web_search result."}}, "required": ["url"]}}},
-]
 
-
-async def ask(client, L, tools, messages):
+async def ask(client, L, schema, tool_session, messages):
     calls = []
+    req_kwargs = {"tools": schema} if schema else {}
     for _ in range(6):
         r = await client.chat.completions.create(model=L["model"], max_tokens=L["max_tokens"],
-                                                 messages=messages, tools=SCHEMA, **L.get("extra", {}))  # as Pipecat passes it
+                                                 messages=messages, **req_kwargs, **L.get("extra", {}))  # as Pipecat passes it
         m = r.choices[0].message
         messages.append(m.model_dump(exclude_none=True))
         if not m.tool_calls:
@@ -53,28 +47,34 @@ async def ask(client, L, tools, messages):
         for tc in m.tool_calls:
             args = json.loads(tc.function.arguments)
             calls.append(f"{tc.function.name}({next(iter(args.values()), '')})"[:70])
-            out = await getattr(tools, tc.function.name)(**args)
+            out = await tool_session.call(tc.function.name, args)
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
     return "(tool loop limit)", calls
 
 
 async def main(path):
     cfg = load_config(path)
-    L, S = cfg["llm"], cfg["search"]
+    L = cfg["llm"]
     client = AsyncOpenAI(api_key=L["key"], base_url=L["url"])
+    registry = await build_registry(cfg)
+    schema = registry.openai_tools()
     words = []
-    for convo in QUESTIONS:
-        tools = Tools(S["url"], S.get("proxy"), S.get("results", 5))
-        messages = [{"role": "system", "content": system_prompt(cfg, datetime.now(timezone.utc))}]
-        for q in convo:
-            tools.new_turn()
-            messages.append({"role": "user", "content": q})
-            t = time.monotonic()
-            text, calls = await ask(client, L, tools, messages)
-            n = len(text.split())
-            words.append(n)
-            print(f"[{n:2d}w ~{n / 2.5:4.1f}s {time.monotonic() - t:4.1f}s] {q}\n    {text}\n    tools: {calls}")
-    print(f"\nmean {sum(words) / len(words):.0f} words, max {max(words)}")
+    try:
+        for convo in QUESTIONS:
+            tool_session = registry.new_session()
+            prompt = system_prompt(cfg, datetime.now(timezone.utc), registry.prompts)
+            messages = [{"role": "system", "content": prompt}]
+            for q in convo:
+                tool_session.new_turn()
+                messages.append({"role": "user", "content": q})
+                t = time.monotonic()
+                text, calls = await ask(client, L, schema, tool_session, messages)
+                n = len(text.split())
+                words.append(n)
+                print(f"[{n:2d}w ~{n / 2.5:4.1f}s {time.monotonic() - t:4.1f}s] {q}\n    {text}\n    tools: {calls}")
+        print(f"\nmean {sum(words) / len(words):.0f} words, max {max(words)}")
+    finally:
+        await registry.aclose()
 
 
 if __name__ == "__main__":

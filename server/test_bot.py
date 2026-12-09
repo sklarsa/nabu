@@ -69,6 +69,33 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((c["stt"]["key"], c["llm"]["key"]), ("s", "k"))
         self.assertNotIn("key", c["tts"])
 
+    def test_local_overlay_merges_and_resolves_plugin_and_mcp_envs(self):
+        import tempfile
+        from pathlib import Path
+        os.environ["RADIANCE_KEY"] = "k"
+        os.environ["HA_TOKEN"] = "ha-secret"
+        os.environ["CAL_TOKEN"] = "cal-secret"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "nabu.toml").write_text(
+                'timezone = "UTC"\n[llm]\nkey_env = "RADIANCE_KEY"\nsystem = "Base prompt."\n',
+                encoding="utf-8",
+            )
+            (p / "nabu.local.toml").write_text(
+                'timezone = "America/New_York"\n'
+                '[llm]\nsystem_append = "Personal context."\n'
+                '[plugins]\ndir = "/app/plugins"\n'
+                '[plugins.home]\ntoken_env = "HA_TOKEN"\n'
+                '[[mcp]]\nname = "cal"\nurl = "http://cal/mcp"\ntoken_env = "CAL_TOKEN"\n',
+                encoding="utf-8",
+            )
+            c = load_config(str(p / "nabu.toml"))
+            self.assertEqual(c["timezone"], "America/New_York")
+            self.assertEqual(c["llm"]["system"], "Base prompt.")
+            self.assertEqual(c["llm"]["system_append"], "Personal context.")
+            self.assertEqual(c["plugins"]["home"]["token"], "ha-secret")
+            self.assertEqual(c["mcp"][0]["token"], "cal-secret")
+
 
 class PromptTest(unittest.TestCase):
     def test_now_filled_in_local_time(self):
@@ -76,6 +103,28 @@ class PromptTest(unittest.TestCase):
         now = datetime(2026, 12, 1, 21, 5, tzinfo=ZoneInfo("UTC"))
         self.assertEqual(system_prompt(cfg, now),
                          "It is Tuesday, December 1, 2026, 4:05 PM (America/New_York). Be brief.")
+
+    def test_system_append_file_and_plugin_prompts(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "me.md").write_text("Home is in Boston. Today is {now}.", encoding="utf-8")
+            cfg = {
+                "_config_dir": tmp,
+                "timezone": "America/New_York",
+                "llm": {
+                    "system": "Base.",
+                    "system_append": "Be friendly.",
+                    "system_append_file": "me.md",
+                },
+            }
+            now = datetime(2026, 12, 1, 21, 5, tzinfo=ZoneInfo("UTC"))
+            out = system_prompt(cfg, now, extra_prompts=["Use lights tool."])
+            self.assertIn("Base.", out)
+            self.assertIn("Be friendly.", out)
+            self.assertIn("Home is in Boston. Today is Tuesday, December 1, 2026, 4:05 PM (America/New_York).", out)
+            self.assertIn("Use lights tool.", out)
 
 
 class LoggingTest(unittest.TestCase):
@@ -177,3 +226,16 @@ class TtsTest(unittest.IsolatedAsyncioTestCase):
         [f async for f in tts.run_tts("Hello.", "c1")]
         self.assertEqual(sent[0]["stream_format"], "audio")
         self.assertEqual(sent[0]["instructions"], "calm")
+
+
+class AppHealthTest(unittest.IsolatedAsyncioTestCase):
+    async def test_lifespan_builds_registry_and_health_reports_counts(self):
+        import httpx
+        from bot import make_app
+
+        app = make_app({"search": {"url": "http://search:8080"}})
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+                r = await c.get("/health")
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json(), {"status": "ok", "tools": 2, "errors": 0})

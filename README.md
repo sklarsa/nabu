@@ -98,9 +98,11 @@ variables. Settings are compiled in: a new server address means reflashing.
 | `search` | [SearXNG](https://github.com/searxng/searxng) | the model's `web_search` |
 | `egress` | [smokescreen](https://github.com/stripe/smokescreen) | `read_page` fetches go through it; refuses LAN/private addresses |
 
-The model's only tools are `web_search` and `read_page`; `read_page` only opens URLs its own
-searches returned. Containers run read-only, non-root, with no host mounts but their config, and
-never the Docker socket. Searches and page fetches are the only traffic that leaves the network.
+The built-in tools are `web_search` and `read_page`; `read_page` only opens URLs its own searches
+returned. You can extend `nabu` with private personalization, drop-in Python plugins, and external
+MCP servers without putting anything private in this repo — see [docs/plugins.md](docs/plugins.md).
+Containers run read-only, non-root, with no host mounts but their config, and never the Docker
+socket. Searches and page fetches are the only traffic that leaves the network by default.
 
 Tuning knobs in `server/nabu.toml`: the system prompt (answers stay under ~25 words), `volume`
 (reply loudness), `idle_secs` (silence that ends a conversation), `reply_secs` (a turn with no

@@ -3,9 +3,12 @@
 Device sends mic audio (16 kHz s16le mono) as binary frames; we send reply audio the same
 way, plus JSON events: listening (your turn), thinking (turn over, working), speaking."""
 import asyncio
+from collections.abc import Sequence
+from contextlib import asynccontextmanager
 import functools
 import json
 import os
+from pathlib import Path
 import sys
 import tomllib
 from datetime import datetime
@@ -15,7 +18,6 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket
 from loguru import logger
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame, EndFrame,
                                    Frame, InputAudioRawFrame, OutputAudioRawFrame, TTSSpeakFrame)
@@ -27,7 +29,6 @@ from pipecat.processors.aggregators.llm_response_universal import (LLMContextAgg
                                                                    LLMUserAggregatorParams)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.serializers.base_serializer import FrameSerializer
-from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai import tts as openai_tts
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAISTTService
@@ -36,27 +37,68 @@ from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPI
 from pipecat.turns.user_mute.always_user_mute_strategy import AlwaysUserMuteStrategy
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 
-from tools import Tools
+from plugins import PluginRegistry, build_registry, deep_merge, resolve_env_keys
 
 RATE = 16000
 SORRY = "Sorry, something went wrong."
 
 
-def load_config(path: str) -> dict:
-    with open(path, "rb") as f:
+def load_config(path: str, local_path: str | None = None) -> dict:
+    base_file = Path(path)
+    with open(base_file, "rb") as f:
         c = tomllib.load(f)
+
+    overlay: Path | None = None
+    if local_path is not None:
+        overlay = Path(local_path)
+    elif env_local := os.environ.get("NABU_LOCAL_CONFIG"):
+        overlay = Path(env_local)
+    else:
+        sibling = base_file.with_name("nabu.local.toml")
+        if sibling.is_file():
+            overlay = sibling
+
+    if overlay is not None:
+        with open(overlay, "rb") as f:
+            c = deep_merge(c, tomllib.load(f))
+
+    c["_config_dir"] = str((overlay or base_file).parent)
+
     for part in ("stt", "llm", "tts"):  # a service behind an API key names its variable
-        if "key_env" in c.get(part, {}):
-            c[part]["key"] = os.environ[c[part]["key_env"]]
+        if part in c and isinstance(c[part], dict):
+            c[part] = resolve_env_keys(c[part], context=part)
+    if isinstance(c.get("plugins"), dict):
+        c["plugins"] = resolve_env_keys(c["plugins"], context="plugins")
+    if isinstance(c.get("mcp"), list):
+        c["mcp"] = [
+            resolve_env_keys(entry, context=f"mcp[{i}]") if isinstance(entry, dict) else entry
+            for i, entry in enumerate(c["mcp"])
+        ]
     return c
 
 
-def system_prompt(cfg: dict, now: datetime) -> str:
-    """The LLM's system prompt with {now} as the local date and time (it has no clock)."""
+def system_prompt(cfg: dict, now: datetime, extra_prompts: Sequence[str] = ()) -> str:
+    """The LLM's system prompt with optional private/plugin additions and {now} local time."""
+    llm_cfg = cfg["llm"]
+    parts = [llm_cfg["system"].strip()]
+    if append := llm_cfg.get("system_append"):
+        if str(append).strip():
+            parts.append(str(append).strip())
+    if append_file := llm_cfg.get("system_append_file"):
+        p = Path(append_file)
+        if not p.is_absolute() and "_config_dir" in cfg:
+            p = Path(cfg["_config_dir"]) / p
+        text = p.read_text(encoding="utf-8").strip()
+        if text:
+            parts.append(text)
+    for snippet in extra_prompts:
+        if snippet and snippet.strip():
+            parts.append(snippet.strip())
+
     tz = cfg.get("timezone", "UTC")
     t = now.astimezone(ZoneInfo(tz))
     stamp = f"{t:%A, %B} {t.day}, {t.year}, {t.hour % 12 or 12}:{t:%M %p} ({tz})"
-    return cfg["llm"]["system"].replace("{now}", stamp)
+    return "\n\n".join(parts).replace("{now}", stamp)
 
 
 def setup_logging(log_text: bool, sink=sys.stderr):
@@ -187,7 +229,11 @@ def make_tts(T: dict) -> OpenAITTSService:
     return tts
 
 
-async def run_session(ws: WebSocket, cfg: dict):
+async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None = None):
+    owns_registry = registry is None
+    if registry is None:
+        registry = await build_registry(cfg)
+
     async def send(event: dict):
         try:
             await ws.send_text(encode_event(event))
@@ -207,38 +253,14 @@ async def run_session(ws: WebSocket, cfg: dict):
         model=L["model"], max_tokens=L["max_tokens"], extra=dict(L.get("extra", {}))))
     tts = make_tts(T)
 
-    S = cfg["search"]
-    tools = Tools(S["url"], S.get("proxy"), S.get("results", 5))
     log_text = cfg.get("log_text", False)
+    tool_session = registry.new_session(log_text=log_text)
+    if registry.tools:
+        registry.register_pipecat(llm, tool_session)
 
-    async def web_search(params: FunctionCallParams, query: str):
-        """Search the web. Returns title, URL and snippet for the top results.
-
-        Args:
-            query: what to search for.
-        """
-        if log_text:
-            logger.info(f"web_search {query!r}")
-        try:
-            await params.result_callback(await tools.web_search(query))
-        except Exception as e:
-            await params.result_callback(f"failed: {type(e).__name__}")
-
-    async def read_page(params: FunctionCallParams, url: str):
-        """Read the main text of a page that web_search returned.
-
-        Args:
-            url: a URL from a web_search result.
-        """
-        if log_text:
-            logger.info(f"read_page {url}")
-        await params.result_callback(await tools.read_page(url))
-
-    for fn in (web_search, read_page):
-        llm.register_direct_function(fn)
-
-    ctx = LLMContext([{"role": "system", "content": system_prompt(cfg, datetime.now(ZoneInfo("UTC")))}],
-                     tools=ToolsSchema(standard_tools=[web_search, read_page]))
+    prompt = system_prompt(cfg, datetime.now(ZoneInfo("UTC")), registry.prompts)
+    ctx_kwargs = {"tools": registry.pipecat_tools()} if registry.tools else {}
+    ctx = LLMContext([{"role": "system", "content": prompt}], **ctx_kwargs)
     agg = LLMContextAggregatorPair(ctx, user_params=LLMUserAggregatorParams(
         vad_analyzer=SileroVADAnalyzer(),
         user_mute_strategies=[AlwaysUserMuteStrategy()],
@@ -258,7 +280,7 @@ async def run_session(ws: WebSocket, cfg: dict):
 
     @agg.user().event_handler("on_user_turn_stopped")
     async def on_turn_stopped(_agg, *args):
-        tools.new_turn()
+        tool_session.new_turn()
         await turns.user_stopped()
 
     @agg.user().event_handler("on_user_turn_idle")
@@ -283,11 +305,29 @@ async def run_session(ws: WebSocket, cfg: dict):
         await PipelineRunner(handle_sigint=False).run(task)
     finally:
         turns.closed()
+        if owns_registry:
+            await registry.aclose()
 
 
-def make_app(cfg: dict) -> FastAPI:
-    app = FastAPI()
+def make_app(cfg: dict, registry: PluginRegistry | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        owns = registry is None
+        reg = registry if registry is not None else await build_registry(cfg)
+        app.state.registry = reg
+        try:
+            yield
+        finally:
+            if owns:
+                await reg.aclose()
+
+    app = FastAPI(lifespan=lifespan)
     current: dict = {}
+
+    @app.get("/health")
+    async def health():
+        reg: PluginRegistry = app.state.registry
+        return {"status": "ok", "tools": len(reg.tools), "errors": len(reg.errors)}
 
     @app.websocket("/session")
     async def session(ws: WebSocket):
@@ -298,7 +338,7 @@ def make_app(cfg: dict) -> FastAPI:
         current["task"] = me = asyncio.current_task()
         logger.info("session open")
         try:
-            await run_session(ws, cfg)
+            await run_session(ws, cfg, app.state.registry)
         except asyncio.CancelledError:
             logger.info("session replaced")
         finally:

@@ -3,5 +3,9 @@ target/
 __pycache__/
 training/data/
 server/.env
+server/nabu.local.toml
+server/compose.override.yml
+server/plugins/
+server/private/
 tap/
 radiance/.env

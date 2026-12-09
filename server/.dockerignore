@@ -1,0 +1,8 @@
+# Never bake private local files or secrets into the Docker image; mount them at runtime.
+.env
+nabu.local.toml
+compose.override.yml
+plugins/
+private/
+__pycache__/
+*.pyc

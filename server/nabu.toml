@@ -51,6 +51,8 @@ wikipedia = true
 finance = true
 news = true
 dictionary = true
+sports = true
+tides = true
 
 [weather]
 units = "fahrenheit"  # "fahrenheit" or "celsius"; set `location` (or `lat`/`lon`) in nabu.local.toml for default home weather

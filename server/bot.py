@@ -15,6 +15,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import numpy as np
+from pydantic import BaseModel
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse
@@ -40,6 +41,7 @@ from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPI
 from pipecat.turns.user_mute.always_user_mute_strategy import AlwaysUserMuteStrategy
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 
+from alerts import Alert, AlertHub
 from ota import OtaStore
 from plugins import PluginRegistry, build_registry, deep_merge, resolve_env_keys
 
@@ -368,12 +370,26 @@ async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None 
             await registry.aclose()
 
 
-def make_app(cfg: dict, registry: PluginRegistry | None = None) -> FastAPI:
+class AnnounceRequest(BaseModel):
+    text: str
+    mode: str = "once"
+
+
+def make_app(
+    cfg: dict,
+    registry: PluginRegistry | None = None,
+    alert_hub: AlertHub | None = None,
+) -> FastAPI:
+    hub = alert_hub if alert_hub is not None else AlertHub(cfg.get("tts"))
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         owns = registry is None
-        reg = registry if registry is not None else await build_registry(cfg)
+        reg = registry if registry is not None else await build_registry(cfg, alert_hub=hub)
         app.state.registry = reg
+        app.state.alert_hub = hub
+        if reg.timer_manager is not None:
+            reg.timer_manager.start_scheduler()
         try:
             yield
         finally:
@@ -388,6 +404,25 @@ def make_app(cfg: dict, registry: PluginRegistry | None = None) -> FastAPI:
     async def health():
         reg: PluginRegistry = app.state.registry
         return {"status": "ok", "tools": len(reg.tools), "errors": len(reg.errors)}
+
+    @app.post("/announce")
+    async def announce(req: AnnounceRequest):
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="text must not be empty")
+        if req.mode not in ("once", "ring"):
+            raise HTTPException(status_code=400, detail="mode must be 'once' or 'ring'")
+        alert = Alert(text=text, mode=req.mode)
+        await hub.enqueue(alert)
+        return {"id": alert.id, "devices": hub.device_count}
+
+    @app.websocket("/device")
+    async def device(ws: WebSocket):
+        await hub.handle_device_ws(ws)
+
+    @app.websocket("/alert")
+    async def alert_stream(ws: WebSocket):
+        await hub.handle_alert_ws(ws)
 
     @app.get("/ota/manifest")
     async def ota_manifest():

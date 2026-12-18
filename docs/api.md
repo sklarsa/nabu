@@ -47,6 +47,20 @@ speaking, answers, takes follow-ups, and closes the socket when the conversation
 
 Both directions: **16 kHz, signed 16-bit little-endian, mono, no header.** Fixed; no negotiation.
 
+## Proactive Alerts (Timers & Announcements)
+
+- `GET /device` (WebSocket): lightweight persistent control connection held by the board whenever
+  Wi-Fi is up (pings every 20 s). The server sends `{"type":"alert"}` whenever a timer expires or
+  an announcement is queued.
+- `GET /alert` (WebSocket): opened by the board when `Ready` after receiving `{"type":"alert"}`.
+  The server streams 16 kHz s16le mono PCM (chime + spoken message). For repeating timer rings,
+  the server sends `{"type":"pause"}` after each ring and waits ~2.5 s before repeating, letting
+  the speaker drain silent. Saying **"Okay Nabu"** (the wake-word detector stays active in
+  `Alerting`) or pressing `BOOT` immediately stops playback and closes `/alert` to dismiss the
+  alert.
+- `POST /announce` (HTTP JSON `{"text":"...","mode":"once"|"ring"}`): queues a spoken alert for
+  connected devices.
+
 ## OTA Firmware Updates
 
 While idle (`Ready`), the device polls `GET /ota/manifest` on startup and every 30 s:

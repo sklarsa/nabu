@@ -106,10 +106,14 @@ class WeatherClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await client.get_weather("Boston")).startswith("failed: HTTPStatusError"))
 
     async def test_registry_toggle(self):
-        reg_on = await build_registry({"builtins": {"conversions": False, "time": False, "end_session": False, "weather": True}})
+        reg_on = await build_registry({"builtins": {
+            "conversions": False, "time": False, "end_session": False, "timers": False, "weather": True,
+        }})
         self.assertEqual([t.name for t in reg_on.tools], ["get_weather"])
 
-        reg_off = await build_registry({"builtins": {"conversions": False, "time": False, "end_session": False, "weather": False}})
+        reg_off = await build_registry({"builtins": {
+            "conversions": False, "time": False, "end_session": False, "timers": False, "weather": False,
+        }})
         self.assertEqual(reg_off.tools, [])
 
 

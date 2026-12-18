@@ -8,18 +8,7 @@ translucent LED windows) with the 3 W speaker behind a flush centered rear grill
 Designed for a **Bambu P2S + AMS** with **zero supports**, **zero glue**, and only **4 color-swap
 layers** (`0.8 mm` flush face-down inlay).
 
----
-
-## Step 1: Fast Fit-Test Prints (~5–10 min each)
-
-1. **`test_pcb_fit.stl`** — Left & right Perma-Proto M3 standoffs + top/bottom center edge cradles.
-2. **`test_speaker_fit.stl`** — Flush rear speaker grille, oval acoustic sealing rim, and 4 M3 bosses.
-3. **`test_controls_leds.stl`** — Left `RESET`/`BOOT` patch + captive `BOOT` plunger + right roomy
-   baffled LED light-box with built-in `0.60 mm` (3-layer) diffuser skin.
-
----
-
-## Step 2: Final AMS Enclosure Parts
+## AMS Enclosure Parts
 
 ### Multi-color Front Bezel (load as ONE multi-part object in Bambu Studio!)
 Select all 3 files together, drag them onto the build plate, click **"Yes — load as a single object

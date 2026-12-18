@@ -4,6 +4,7 @@ timezone = "America/New_York"
 idle_secs = 6
 reply_secs = 15  # a turn with no reply by then gives the turn back (worst seen: 5.5 s, two searches)
 session_cap_secs = 300
+memory_ttl_secs = 180  # short-term cross-session memory (seconds) for follow-ups and "repeat that"
 
 [stt]
 url = "http://192.168.7.73:8100/v1"
@@ -45,6 +46,11 @@ time = true
 end_session = true
 weather = true
 timers = true
+voice_style = true
+wikipedia = true
+finance = true
+news = true
+dictionary = true
 
 [weather]
 units = "fahrenheit"  # "fahrenheit" or "celsius"; set `location` (or `lat`/`lon`) in nabu.local.toml for default home weather

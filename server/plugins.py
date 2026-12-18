@@ -300,6 +300,7 @@ class PluginRegistry:
         self._shutdown_hooks: list[Callable[[], Awaitable[None] | None]] = []
         self._mcp_clients: list[MCPClient] = []
         self.timer_manager: Any = None
+        self.voice_state: Any = None
 
     @property
     def tools(self) -> list[ToolSpec]:
@@ -555,6 +556,7 @@ async def build_registry(
     *,
     strict: bool = False,
     alert_hub: Any = None,
+    voice_state: Any = None,
 ) -> PluginRegistry:
     """Build a complete PluginRegistry from loaded nabu config."""
     registry = PluginRegistry()
@@ -581,6 +583,14 @@ async def build_registry(
             register_builtin_timer_tools(registry, manager)
             registry.timer_manager = manager
             registry.add_shutdown_hook(manager.aclose)
+        if builtins_cfg.get("voice_style", True):
+            from memory import VoiceState, register_builtin_voice_tool
+            tts_cfg = cfg.get("tts") if isinstance(cfg.get("tts"), dict) else {}
+            vs = voice_state if voice_state is not None else VoiceState(tts_cfg.get("instructions"))
+            register_builtin_voice_tool(registry, vs)
+            registry.voice_state = vs
+        from info_tools import register_builtin_info_tools
+        register_builtin_info_tools(registry, cfg, builtins_cfg)
 
     plugins_cfg = cfg.get("plugins")
     if isinstance(plugins_cfg, dict) and plugins_cfg.get("dir"):

@@ -104,13 +104,16 @@ update is writing, both the Processing (blue) and Playing (green) LEDs light tog
 | `egress` | [smokescreen](https://github.com/stripe/smokescreen) | `read_page` fetches go through it; refuses LAN/private addresses |
 
 The built-in tools are `web_search`, `read_page` (only opens URLs its own searches returned),
-`get_weather` (Open-Meteo, no API key), `convert_units` (unit/temperature/cooking conversions),
-`world_clock`, `date_math`, `set_timer` / `check_timers` / `modify_timer` (persisted in SQLite,
-with chime + spoken announcement; stop a ringing timer by saying **"Okay Nabu"** or pressing
-`BOOT`), and `end_conversation`. You can toggle built-ins under `[builtins]` in `server/nabu.toml`
-(and set a default home location under `[weather]` in `nabu.local.toml`), or extend `nabu` with
-private personalization, drop-in Python plugins, and external MCP servers without putting anything
-private in this repo — see [docs/plugins.md](docs/plugins.md).
+`get_weather` (Open-Meteo weather, UV index, air quality, sunrise/sunset), `wikipedia`,
+`convert_currency`, `get_market_price`, `get_news` (RSS/Atom), `define_word`, `convert_units`,
+`world_clock`, `date_math`, `set_timer` / `check_timers` / `modify_timer` (persisted in SQLite;
+stop a ringing timer by saying **"Okay Nabu"** or pressing `BOOT`), `set_voice_style` (live
+Breeze-TTS-2 delivery changes), and `end_conversation`. Short-term cross-session memory keeps the
+last 3 minutes of turns for follow-ups or *"repeat that"*. You can toggle built-ins under
+`[builtins]` in `server/nabu.toml` (and set a default home location under `[weather]` in
+`nabu.local.toml`), or extend `nabu` with private personalization, drop-in Python plugins, and
+external MCP servers without putting anything private in this repo — see
+[docs/plugins.md](docs/plugins.md).
 Containers run read-only, non-root, with no host mounts but their config, and never the Docker
 socket. Searches and page fetches are the only traffic that leaves the network by default.
 

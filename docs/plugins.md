@@ -18,6 +18,10 @@ from environment variables (e.g. `token_env = "HA_TOKEN"` sets `token`).
 # nabu.local.toml (kept private, mounted read-only at /app/nabu.local.toml)
 timezone = "America/New_York"
 
+[weather]
+location = "Boston, MA"  # or set lat = 42.3601, lon = -71.0589, label = "Boston"
+units = "fahrenheit"
+
 [llm]
 system_append = "Prefer Fahrenheit."
 system_append_file = "/app/private/prompt.md"  # optional longer personal context; supports {now}

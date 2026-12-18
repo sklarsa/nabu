@@ -561,6 +561,9 @@ async def build_registry(cfg: dict[str, Any], *, strict: bool = False) -> Plugin
     if isinstance(builtins_cfg, dict) and builtins_cfg.get("enabled", True):
         from utility_tools import register_builtin_utility_tools
         register_builtin_utility_tools(registry, cfg, builtins_cfg)
+        if builtins_cfg.get("weather", True):
+            from weather import register_builtin_weather_tool
+            register_builtin_weather_tool(registry, cfg)
 
     plugins_cfg = cfg.get("plugins")
     if isinstance(plugins_cfg, dict) and plugins_cfg.get("dir"):

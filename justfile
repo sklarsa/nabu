@@ -16,19 +16,20 @@ ota:
         && mv server/ota/firmware.bin.tmp server/ota/firmware.bin
 
 # Server stack (docs/api.md): speaches, SearXNG, egress proxy, the bot. Needs server/.env.
+# Runs inside server/ so an optional gitignored server/compose.override.yml is picked up automatically.
 up:
-    docker compose -f server/compose.yml up -d --build
+    cd server && docker compose up -d --build
 
 down:
-    docker compose -f server/compose.yml down
+    cd server && docker compose down
 
-# Server tests, inside the bot image
+# Server tests, inside the bot image (explicit -f ignores local private overrides)
 server-test:
     docker compose -f server/compose.yml build nabu
     docker compose -f server/compose.yml run --rm --no-deps nabu python -m unittest discover -s /app
 
 logs *args:
-    docker compose -f server/compose.yml logs -f {{args}}
+    cd server && docker compose logs -f {{args}}
 
 # Host tests for src/lib.rs
 test *args:

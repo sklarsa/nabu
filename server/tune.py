@@ -39,6 +39,8 @@ QUESTIONS = [
     ["What is Nvidia trading at?"],
     ["What is the top tech news right now?"],
     ["Define ephemeral."],
+    ["What are the NBA scores today?"],
+    ["When is high tide today and what's the water temperature?"],
     ["Set a 10 minute pasta timer.", "Cancel the pasta timer."],
     ["Thanks, that is all, goodbye."],
 ]

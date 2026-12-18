@@ -104,11 +104,12 @@ update is writing, both the Processing (blue) and Playing (green) LEDs light tog
 | `egress` | [smokescreen](https://github.com/stripe/smokescreen) | `read_page` fetches go through it; refuses LAN/private addresses |
 
 The built-in tools are `web_search`, `read_page` (only opens URLs its own searches returned),
-`get_weather` (Open-Meteo weather, UV index, air quality, sunrise/sunset), `wikipedia`,
-`convert_currency`, `get_market_price`, `get_news` (RSS/Atom), `define_word`, `convert_units`,
-`world_clock`, `date_math`, `set_timer` / `check_timers` / `modify_timer` (persisted in SQLite;
-stop a ringing timer by saying **"Okay Nabu"** or pressing `BOOT`), `set_voice_style` (live
-Breeze-TTS-2 delivery changes), and `end_conversation`. Short-term cross-session memory keeps the
+`get_weather` (Open-Meteo weather, UV index, air quality, sunrise/sunset), `get_tides` (NOAA
+high/low tides + Open-Meteo marine water temp & waves), `get_sports` (ESPN live scores &
+schedules), `wikipedia`, `convert_currency`, `get_market_price`, `get_news` (RSS/Atom),
+`define_word`, `convert_units`, `world_clock`, `date_math`, `set_timer` / `check_timers` /
+`modify_timer` (persisted in SQLite; stop a ringing timer by saying **"Okay Nabu"** or pressing
+`BOOT`), `set_voice_style` (live Breeze-TTS-2 delivery changes), and `end_conversation`. Short-term cross-session memory keeps the
 last 3 minutes of turns for follow-ups or *"repeat that"*. You can toggle built-ins under
 `[builtins]` in `server/nabu.toml` (and set a default home location under `[weather]` in
 `nabu.local.toml`), or extend `nabu` with private personalization, drop-in Python plugins, and

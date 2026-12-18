@@ -591,6 +591,8 @@ async def build_registry(
             registry.voice_state = vs
         from info_tools import register_builtin_info_tools
         register_builtin_info_tools(registry, cfg, builtins_cfg)
+        from sports_tides import register_builtin_sports_and_tides
+        register_builtin_sports_and_tides(registry, cfg, builtins_cfg)
 
     plugins_cfg = cfg.get("plugins")
     if isinstance(plugins_cfg, dict) and plugins_cfg.get("dir"):

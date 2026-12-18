@@ -42,6 +42,7 @@ from pipecat.turns.user_mute.always_user_mute_strategy import AlwaysUserMuteStra
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 
 from alerts import Alert, AlertHub
+from memory import ConversationMemory, VoiceState
 from ota import OtaStore
 from plugins import PluginRegistry, build_registry, deep_merge, resolve_env_keys
 
@@ -290,10 +291,17 @@ def make_tts(T: dict) -> OpenAITTSService:
     return tts
 
 
-async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None = None):
+async def run_session(
+    ws: WebSocket,
+    cfg: dict,
+    registry: PluginRegistry | None = None,
+    *,
+    memory: ConversationMemory | None = None,
+    voice_state: VoiceState | None = None,
+):
     owns_registry = registry is None
     if registry is None:
-        registry = await build_registry(cfg)
+        registry = await build_registry(cfg, voice_state=voice_state)
 
     async def send(event: dict):
         try:
@@ -306,13 +314,23 @@ async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None 
         audio_in_sample_rate=RATE, audio_out_sample_rate=RATE,
         serializer=DeviceSerializer(cfg["tts"].get("volume", 1.0)), session_timeout=cfg["session_cap_secs"]))
 
-    S_, T = cfg["stt"], cfg["tts"]
+    S_, T = cfg["stt"], dict(cfg["tts"])
+    if voice_state is not None:
+        if voice_state.instructions:
+            T["instructions"] = voice_state.instructions
+        else:
+            T.pop("instructions", None)
     stt = OpenAISTTService(api_key=S_.get("key", "none"), base_url=S_["url"], model=S_["model"],
                            settings=OpenAISTTService.Settings(prompt=S_["prompt"]) if "prompt" in S_ else None)
     L = cfg["llm"]
     llm = OpenAILLMService(api_key=L["key"], base_url=L["url"], settings=OpenAILLMService.Settings(
         model=L["model"], max_tokens=L["max_tokens"], extra=dict(L.get("extra", {}))))
     tts = make_tts(T)
+    unsub_voice = (
+        voice_state.subscribe(lambda instr: setattr(tts._settings, "instructions", instr))
+        if voice_state is not None
+        else None
+    )
 
     async def end():
         await task.queue_frame(EndFrame())
@@ -325,7 +343,10 @@ async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None 
 
     prompt = system_prompt(cfg, datetime.now(ZoneInfo("UTC")), registry.prompts)
     ctx_kwargs = {"tools": registry.pipecat_tools()} if registry.tools else {}
-    ctx = LLMContext([{"role": "system", "content": prompt}], **ctx_kwargs)
+    initial_messages = [{"role": "system", "content": prompt}]
+    if memory is not None:
+        initial_messages.extend(memory.recent())
+    ctx = LLMContext(initial_messages, **ctx_kwargs)
     agg = LLMContextAggregatorPair(ctx, user_params=LLMUserAggregatorParams(
         vad_analyzer=SileroVADAnalyzer(),
         user_mute_strategies=[AlwaysUserMuteStrategy()],
@@ -365,6 +386,10 @@ async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None 
     try:
         await PipelineRunner(handle_sigint=False).run(task)
     finally:
+        if unsub_voice is not None:
+            unsub_voice()
+        if memory is not None:
+            memory.save_from_messages(ctx.get_messages())
         turns.closed()
         if owns_registry:
             await registry.aclose()
@@ -380,14 +405,24 @@ def make_app(
     registry: PluginRegistry | None = None,
     alert_hub: AlertHub | None = None,
 ) -> FastAPI:
-    hub = alert_hub if alert_hub is not None else AlertHub(cfg.get("tts"))
+    tts_cfg = cfg.get("tts") if isinstance(cfg.get("tts"), dict) else {}
+    voice_state = VoiceState(tts_cfg.get("instructions"))
+    memory = ConversationMemory(
+        ttl_secs=float(cfg.get("memory_ttl_secs", 180)),
+        max_turns=int(cfg.get("memory_max_turns", 6)),
+    )
+    hub = alert_hub if alert_hub is not None else AlertHub(cfg.get("tts"), voice_state=voice_state)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         owns = registry is None
-        reg = registry if registry is not None else await build_registry(cfg, alert_hub=hub)
+        reg = registry if registry is not None else await build_registry(
+            cfg, alert_hub=hub, voice_state=voice_state
+        )
         app.state.registry = reg
         app.state.alert_hub = hub
+        app.state.voice_state = voice_state
+        app.state.memory = memory
         if reg.timer_manager is not None:
             reg.timer_manager.start_scheduler()
         try:
@@ -446,7 +481,10 @@ def make_app(
         current["task"] = me = asyncio.current_task()
         logger.info("session open")
         try:
-            await run_session(ws, cfg, app.state.registry)
+            await run_session(
+                ws, cfg, app.state.registry,
+                memory=app.state.memory, voice_state=app.state.voice_state,
+            )
         except asyncio.CancelledError:
             logger.info("session replaced")
         finally:

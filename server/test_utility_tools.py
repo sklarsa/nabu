@@ -191,9 +191,11 @@ class BuiltinsRegistryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(names, [
             "web_search", "read_page", "convert_units", "world_clock", "date_math",
             "end_conversation", "get_weather", "set_timer", "check_timers", "modify_timer",
+            "set_voice_style", "wikipedia", "convert_currency", "get_market_price",
+            "get_news", "define_word",
         ])
         self.assertEqual(reg.errors, [])
-        self.assertEqual(len(reg.prompts), 5)
+        self.assertEqual(len(reg.prompts), 10)
 
         # Pipecat -> OpenAI schema conversion succeeds cleanly
         formatted = OpenAILLMAdapter().to_provider_tools_format(reg.pipecat_tools())
@@ -203,7 +205,8 @@ class BuiltinsRegistryTest(unittest.IsolatedAsyncioTestCase):
         reg = await build_registry({
             "timezone": "America/New_York",
             "builtins": {"conversions": True, "time": False, "end_session": False,
-                         "weather": False, "timers": False},
+                         "weather": False, "timers": False, "voice_style": False,
+                         "wikipedia": False, "finance": False, "news": False, "dictionary": False},
         })
         self.assertEqual([t.name for t in reg.tools], ["convert_units"])
 

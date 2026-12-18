@@ -119,11 +119,13 @@ class AlertHub:
         tts_cfg: dict | None = None,
         *,
         tts_fn: Callable[[str], Awaitable[bytes]] | None = None,
+        voice_state=None,
         ring_pause_secs: float = RING_PAUSE_SECS,
         pace_audio: bool = True,
     ):
         self._tts_cfg = tts_cfg
         self._tts_fn = tts_fn
+        self._voice_state = voice_state
         self._ring_pause_secs = ring_pause_secs
         self._pace_audio = pace_audio
         self._devices: set[WebSocket] = set()
@@ -200,7 +202,13 @@ class AlertHub:
         if self._tts_fn is not None:
             speech = await self._tts_fn(alert.text)
         else:
-            speech = await synthesize_tts_pcm(self._tts_cfg, alert.text)
+            tts_cfg = dict(self._tts_cfg) if isinstance(self._tts_cfg, dict) else self._tts_cfg
+            if isinstance(tts_cfg, dict) and self._voice_state is not None:
+                if self._voice_state.instructions:
+                    tts_cfg["instructions"] = self._voice_state.instructions
+                else:
+                    tts_cfg.pop("instructions", None)
+            speech = await synthesize_tts_pcm(tts_cfg, alert.text)
         if not speech:
             return chime
         gap = b"\x00" * (RATE * 2 * 150 // 1000)  # 150 ms gap between chime and voice

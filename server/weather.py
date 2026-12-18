@@ -5,6 +5,7 @@ Routed through nabu's egress proxy when configured. Uses an in-memory geocoding 
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import date as Date, datetime
 import re
@@ -16,6 +17,7 @@ from plugins import PluginRegistry
 
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 TIMEOUT = 5.0
 _MAX_CACHE = 128
 
@@ -115,6 +117,28 @@ def _fmt_hour(iso_ts: str) -> str:
         return f"{dt.hour % 12 or 12} {dt:%p}"
     except ValueError:
         return iso_ts
+
+
+def _fmt_clock(iso_ts: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_ts)
+        return f"{dt.hour % 12 or 12}:{dt:%M %p}"
+    except ValueError:
+        return iso_ts
+
+
+def _aqi_category(aqi: float) -> str:
+    if aqi <= 50:
+        return "good"
+    if aqi <= 100:
+        return "moderate"
+    if aqi <= 150:
+        return "unhealthy for sensitive groups"
+    if aqi <= 200:
+        return "unhealthy"
+    if aqi <= 300:
+        return "very unhealthy"
+    return "hazardous"
 
 
 def _fmt_day_label(iso_day: str, idx: int) -> str:
@@ -251,24 +275,51 @@ class WeatherClient:
                 "longitude": place.lon,
                 "current": "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
                 "hourly": "temperature_2m,precipitation_probability,weather_code",
-                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset,uv_index_max",
                 "temperature_unit": temp_unit,
                 "wind_speed_unit": wind_unit,
                 "precipitation_unit": precip_unit,
                 "timezone": "auto",
                 "forecast_days": days,
             }
+            aq_params = {
+                "latitude": place.lat,
+                "longitude": place.lon,
+                "current": "us_aqi,pm2_5,uv_index",
+                "timezone": "auto",
+            }
             async with self._client() as c:
-                r = await c.get(FORECAST_URL, params=params)
-                r.raise_for_status()
-                data = r.json()
+                async def _fetch_forecast():
+                    r = await c.get(FORECAST_URL, params=params)
+                    r.raise_for_status()
+                    return r.json()
+
+                async def _fetch_aq():
+                    try:
+                        r = await c.get(AIR_QUALITY_URL, params=aq_params)
+                        r.raise_for_status()
+                        return r.json()
+                    except Exception:
+                        return None
+
+                data, aq_data = await asyncio.gather(_fetch_forecast(), _fetch_aq())
         except httpx.HTTPError as e:
             return f"failed: {type(e).__name__}"
 
-        return self._format_forecast(place.label, data, deg=deg, wind_unit=wind_unit, days=days)
+        return self._format_forecast(
+            place.label, data, aq_data=aq_data, deg=deg, wind_unit=wind_unit, days=days
+        )
 
     @staticmethod
-    def _format_forecast(label: str, data: dict[str, Any], *, deg: str, wind_unit: str, days: int) -> str:
+    def _format_forecast(
+        label: str,
+        data: dict[str, Any],
+        *,
+        aq_data: dict[str, Any] | None = None,
+        deg: str,
+        wind_unit: str,
+        days: int,
+    ) -> str:
         lines: list[str] = []
         cur = data.get("current") or {}
         if cur:
@@ -316,6 +367,31 @@ class WeatherClient:
         d_max = daily.get("temperature_2m_max") or []
         d_min = daily.get("temperature_2m_min") or []
         d_prob = daily.get("precipitation_probability_max") or []
+        d_rise = daily.get("sunrise") or []
+        d_set = daily.get("sunset") or []
+        d_uv = daily.get("uv_index_max") or []
+
+        # Sun, UV index & air quality summary for today
+        env_parts: list[str] = []
+        if d_rise and d_rise[0]:
+            env_parts.append(f"sunrise {_fmt_clock(str(d_rise[0]))}")
+        if d_set and d_set[0]:
+            env_parts.append(f"sunset {_fmt_clock(str(d_set[0]))}")
+        aq_cur = (aq_data or {}).get("current") or {}
+        uv_now = aq_cur.get("uv_index")
+        uv_max = d_uv[0] if d_uv else None
+        if uv_now is not None and uv_max is not None:
+            env_parts.append(f"UV now {_round_num(uv_now)} (max {_round_num(uv_max)})")
+        elif uv_max is not None:
+            env_parts.append(f"max UV {_round_num(uv_max)}")
+        elif uv_now is not None:
+            env_parts.append(f"UV {_round_num(uv_now)}")
+        us_aqi = aq_cur.get("us_aqi")
+        if us_aqi is not None:
+            env_parts.append(f"air quality {_aqi_category(float(us_aqi))} (US AQI {_round_num(us_aqi)})")
+        if env_parts:
+            lines.append("Sun & air: " + ", ".join(env_parts) + ".")
+
         for i in range(min(days, len(d_times))):
             day_lbl = _fmt_day_label(str(d_times[i]), i)
             cond = _wmo_text(d_codes[i]) if i < len(d_codes) else "Unknown"
@@ -346,7 +422,7 @@ def register_builtin_weather_tool(registry: PluginRegistry, cfg: dict[str, Any])
     )
 
     async def get_weather(location: str | None = None, days: int = 3) -> str:
-        """Get current weather, next-12-hour rain outlook, and multi-day forecast for a location.
+        """Get current weather, next-12-hour rain outlook, sunrise/sunset, UV index, air quality (AQI), and multi-day forecast for a location.
 
         Args:
             location: City or place name, e.g. "Boston", "Austin, TX", or "Tokyo". Omit for the default home location.
@@ -356,5 +432,5 @@ def register_builtin_weather_tool(registry: PluginRegistry, cfg: dict[str, Any])
 
     registry.add_function(get_weather, trust="read_only", timeout=TIMEOUT + 1.0, source="builtin")
     registry.add_prompt(
-        "Use get_weather for current weather, temperature, rain, and forecasts instead of web_search."
+        "Use get_weather for current weather, temperature, rain, forecasts, sunrise/sunset, UV index, and air quality instead of web_search."
     )

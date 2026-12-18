@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi.responses import FileResponse
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame, EndFrame,
@@ -39,6 +40,7 @@ from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams, FastAPI
 from pipecat.turns.user_mute.always_user_mute_strategy import AlwaysUserMuteStrategy
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 
+from ota import OtaStore
 from plugins import PluginRegistry, build_registry, deep_merge, resolve_env_keys
 
 RATE = 16000
@@ -379,12 +381,26 @@ def make_app(cfg: dict, registry: PluginRegistry | None = None) -> FastAPI:
                 await reg.aclose()
 
     app = FastAPI(lifespan=lifespan)
+    ota_store = OtaStore(cfg.get("ota_dir") or os.environ.get("NABU_OTA_DIR") or "/app/ota")
     current: dict = {}
 
     @app.get("/health")
     async def health():
         reg: PluginRegistry = app.state.registry
         return {"status": "ok", "tools": len(reg.tools), "errors": len(reg.errors)}
+
+    @app.get("/ota/manifest")
+    async def ota_manifest():
+        info = ota_store.manifest()
+        if info is None:
+            raise HTTPException(status_code=404, detail="no firmware staged")
+        return info
+
+    @app.get("/ota/firmware.bin")
+    async def ota_firmware():
+        if ota_store.manifest() is None:
+            raise HTTPException(status_code=404, detail="no firmware staged")
+        return FileResponse(ota_store.firmware_path, media_type="application/octet-stream")
 
     @app.websocket("/session")
     async def session(ws: WebSocket):

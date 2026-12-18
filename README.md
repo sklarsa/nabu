@@ -77,7 +77,8 @@ Needs the `esp` Rust toolchain (`espup install`), `espflash`, `just`, Docker.
 ```sh
 cp server/.env.example server/.env   # then fill in RADIANCE_KEY and SEARXNG_SECRET
 just up                        # server stack on :8080 (first start downloads the speech models)
-NABU_SERVER=<this-host>:8080 WIFI_SSID=… WIFI_PASSWORD=… just flash
+NABU_SERVER=<this-host>:8080 WIFI_SSID=… WIFI_PASSWORD=… just flash  # USB flash (installs dual-OTA partition table)
+NABU_SERVER=<this-host>:8080 WIFI_SSID=… WIFI_PASSWORD=… just ota    # build & stage Wi-Fi OTA update (pulled when Ready)
 just monitor                   # the board's log
 just logs nabu                 # the server's log
 just test                      # host tests for src/lib.rs
@@ -87,7 +88,11 @@ just golden                    # regenerate frontend tables, test vectors, model
 ```
 
 `NABU_SECRETS=<sops file with wifi_ssid, wifi_password>` can stand in for the two Wi-Fi
-variables. Settings are compiled in: a new server address means reflashing.
+variables. Settings are compiled in: a new server address means reflashing (or pushing via `just ota`
+while the old server is still up). Flash once over USB with `just flash` to install the dual-OTA
+partition table (`partitions.csv`); subsequent firmware updates can be pushed over Wi-Fi with
+`just ota`, which writes `server/ota/firmware.bin` (mounted read-only into `nabu`). While an OTA
+update is writing, both the Processing (blue) and Playing (green) LEDs light together.
 
 ## Server
 

@@ -15,6 +15,8 @@ pub enum State {
     Thinking,
     /// The reply is playing; mic not sent.
     Speaking,
+    /// Firmware OTA download and flash write in progress; wake word and sessions paused.
+    Updating,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,10 @@ pub enum Event {
     Closed,
     /// Connect, handshake or socket failure, or the server went silent.
     Failed,
+    /// OTA firmware update started while Ready.
+    OtaStart,
+    /// OTA firmware update failed; returns to Ready with the error LED lit.
+    OtaFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +82,8 @@ impl Machine {
             (Listening | Thinking | Speaking, ServerSpeaking) => (Speaking, self.error),
             (Listening | Thinking | Speaking, Closed) => (Ready, self.error),
             (_, Failed) if in_session => (Ready, true),
+            (Ready, OtaStart) => (Updating, false),
+            (Updating, OtaFailed) => (Ready, true),
             _ => (self.state, self.error),
         };
     }
@@ -100,8 +108,8 @@ impl Machine {
         Leds {
             ready: self.state == State::Ready,
             recording: matches!(self.state, State::Opening | State::Listening),
-            processing: self.state == State::Thinking,
-            playing: self.state == State::Speaking,
+            processing: matches!(self.state, State::Thinking | State::Updating),
+            playing: matches!(self.state, State::Speaking | State::Updating),
             error: self.error,
         }
     }
@@ -229,5 +237,29 @@ mod tests {
         assert!(l(State::Opening).recording && l(State::Listening).recording);
         assert!(l(State::Thinking).processing && !l(State::Thinking).recording);
         assert!(l(State::Speaking).playing && !l(State::Speaking).recording);
+        assert!(l(State::Updating).processing && l(State::Updating).playing && !l(State::Updating).ready);
+    }
+
+    #[test]
+    fn ota_updating_pauses_wake_and_recovers_on_failure() {
+        let mut m = at(State::Ready, false);
+        m.on(OtaStart);
+        assert_eq!((m.state, m.error), (State::Updating, false));
+        assert_eq!(m.mode(), Mode::Off);
+        assert!(!m.capturing());
+        assert!(!m.in_session());
+
+        for e in [Woke, Pressed] {
+            m.on(e);
+            assert_eq!(m.state, State::Updating, "{e:?} during Updating");
+        }
+
+        m.on(OtaFailed);
+        assert_eq!((m.state, m.error), (State::Ready, true));
+
+        // OtaStart ignored outside Ready
+        let mut busy = at(State::Listening, false);
+        busy.on(OtaStart);
+        assert_eq!(busy.state, State::Listening);
     }
 }

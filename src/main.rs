@@ -20,6 +20,11 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer, with_timeout};
 use embedded_io_async::Write as _;
 use esp_backtrace as _;
+use esp_bootloader_esp_idf::{
+    ota::OtaImageState,
+    ota_updater::OtaUpdater,
+    partitions::{PARTITION_TABLE_MAX_LEN, PartitionType, read_partition_table},
+};
 use esp_hal::{
     Blocking,
     analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation},
@@ -31,15 +36,20 @@ use esp_hal::{
     peripherals::{ADC1, GPIO5},
     psram::Psram,
     rng::Rng,
+    system::software_reset,
     time::Rate,
     timer::timg::TimerGroup,
 };
+use esp_storage::FlashStorage;
 use esp_radio::wifi::{
     AuthenticationMethodConfig, Config, ControllerConfig, Interface, PowerSaveMode, WifiController,
     sta::StationConfig,
 };
 use log::{error, info, warn};
 use nabu::audio::{CHIME_BYTES, Carry, FRAME, RATE, mic_frames_to_pcm, pcm_to_stereo};
+use nabu::ota::{
+    Manifest, encode_hex_32, get_request, parse_http_head, parse_manifest, validate_image_header,
+};
 use nabu::state::{Event, Machine, State};
 use nabu::telemetry::{Window, parse_clock};
 use nabu::wake::listen::Listener;
@@ -125,7 +135,7 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         Interface::station(),
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<6>, StackResources::<6>::new()),
+        mk_static!(StackResources<8>, StackResources::<8>::new()),
         seed,
     );
     spawner.spawn(connection(controller).unwrap());
@@ -173,6 +183,8 @@ async fn main(spawner: Spawner) -> ! {
     info!("wake word: {}", word::WAKE_WORD);
     spawner.spawn(mic_task(mic, mic_buf, listener).unwrap());
     let server: SocketAddrV4 = SERVER.parse().expect("NABU_SERVER must be ip:port");
+    let flash = FlashStorage::new(p.FLASH);
+    spawner.spawn(ota_task(stack, server, flash).unwrap());
     spawner.spawn(
         session_task(Session {
             stack,
@@ -857,3 +869,329 @@ async fn tap_task(stack: Stack<'static>, to: SocketAddrV4, pipe: &'static TapPip
 
 /// The self-test round now playing (0: none), for telemetry rows.
 static ROUND: AtomicU32 = AtomicU32::new(0);
+
+/// Atomically transitions Ready -> Updating so a wake word or BOOT press cannot collide with OTA.
+fn try_begin_ota() -> bool {
+    let started = MACHINE.lock(|m| {
+        let mut m = m.borrow_mut();
+        if m.state == State::Ready {
+            m.on(Event::OtaStart);
+            true
+        } else {
+            false
+        }
+    });
+    if started {
+        LEDS_CHANGED.signal(());
+    }
+    started
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // fields are read through Debug, in the log
+enum OtaError {
+    Net,
+    Http(u16),
+    BadImage,
+    Flash,
+    Aborted,
+}
+
+impl OtaError {
+    fn permanent(&self) -> bool {
+        matches!(self, OtaError::BadImage)
+    }
+}
+
+/// Checks `GET /ota/manifest` on the nabu server right after Wi-Fi comes up and every 30 s while
+/// `Ready`. If a different valid image is staged, streams it into the inactive OTA slot, verifies
+/// its SHA-256 directly from flash, activates the slot, and reboots.
+#[embassy_executor::task]
+async fn ota_task(stack: Stack<'static>, server: SocketAddrV4, mut flash: FlashStorage<'static>) {
+    static PT_BUF: ConstStaticCell<[u8; PARTITION_TABLE_MAX_LEN]> =
+        ConstStaticCell::new([0; PARTITION_TABLE_MAX_LEN]);
+    static SECTOR: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0; 4096]);
+    static RX: ConstStaticCell<[u8; 4096]> = ConstStaticCell::new([0; 4096]);
+    static TX: ConstStaticCell<[u8; 512]> = ConstStaticCell::new([0; 512]);
+
+    let pt_buf = PT_BUF.take();
+    let sector = SECTOR.take();
+    let rx = RX.take();
+    let tx = TX.take();
+
+    stack.wait_config_up().await;
+
+    // Confirm we booted from a valid dual-OTA partition table and mark the image valid if needed.
+    let running_sha = match ota_boot_check(&mut flash, pt_buf) {
+        Ok(sha) => sha,
+        Err(()) => {
+            warn!("ota: disabled (no dual-OTA partition table; flash once over USB with partitions.csv)");
+            return;
+        }
+    };
+
+    let mut hex = [0u8; 64];
+    encode_hex_32(&running_sha, &mut hex);
+    if let Ok(s) = core::str::from_utf8(&hex[..12]) {
+        info!("ota: ready, running sha {s}...");
+    }
+
+    let mut failed_sha: Option<[u8; 32]> = None;
+    loop {
+        if state() == State::Ready && stack.is_config_up() {
+            if let Some(manifest) = fetch_manifest(stack, server, rx, tx).await {
+                if manifest.sha256 != running_sha
+                    && failed_sha != Some(manifest.sha256)
+                    && try_begin_ota()
+                {
+                    let mut mhex = [0u8; 64];
+                    encode_hex_32(&manifest.sha256, &mut mhex);
+                    let short = core::str::from_utf8(&mhex[..12]).unwrap_or("?");
+                    info!("ota: downloading {} bytes (sha {short}...)", manifest.size);
+                    match apply_ota(stack, server, &mut flash, pt_buf, sector, rx, tx, manifest).await {
+                        Ok(()) => {
+                            info!("ota: verified, rebooting");
+                            Timer::after_millis(200).await;
+                            software_reset();
+                        }
+                        Err(e) => {
+                            error!("ota: failed ({e:?})");
+                            if e.permanent() {
+                                failed_sha = Some(manifest.sha256);
+                            }
+                            send(Event::OtaFailed);
+                        }
+                    }
+                }
+            }
+        }
+        Timer::after_secs(30).await;
+    }
+}
+
+/// Validates the dual-OTA partition table, confirms the booted slot if pending verify, and
+/// returns the booted app image's ESP-IDF SHA-256 validation digest.
+fn ota_boot_check(
+    flash: &mut FlashStorage<'_>,
+    pt_buf: &mut [u8; PARTITION_TABLE_MAX_LEN],
+) -> Result<[u8; 32], ()> {
+    {
+        let mut updater = OtaUpdater::new(flash, pt_buf).map_err(|_| ())?;
+        match updater.current_ota_state() {
+            Ok(OtaImageState::PendingVerify) | Ok(OtaImageState::New) => {
+                if let Err(e) = updater.set_current_ota_state(OtaImageState::Valid) {
+                    warn!("ota: could not mark image valid: {e:?}");
+                } else {
+                    info!("ota: confirmed running image valid");
+                }
+            }
+            _ => {}
+        }
+    }
+    let pt = read_partition_table(flash, pt_buf).map_err(|_| ())?;
+    let booted = pt.booted_partition().map_err(|_| ())?.ok_or(())?;
+    info!("ota: booted partition {}", booted.label_as_str());
+    booted.sha256(flash).map_err(|_| ())
+}
+
+async fn fetch_manifest(
+    stack: Stack<'static>,
+    server: SocketAddrV4,
+    rx: &mut [u8],
+    tx: &mut [u8],
+) -> Option<Manifest> {
+    let mut sock = TcpSocket::new(stack, rx, tx);
+    sock.set_timeout(Some(Duration::from_secs(5)));
+    let mut req = [0u8; 160];
+    let req_len = get_request(SERVER, "/ota/manifest", &mut req)?;
+    let mut buf = [0u8; 512];
+    let res = with_timeout(Duration::from_secs(5), async {
+        sock.connect((*server.ip(), server.port())).await.ok()?;
+        sock.write_all(&req[..req_len]).await.ok()?;
+        let mut have = 0;
+        let head = loop {
+            if have == buf.len() {
+                return None;
+            }
+            let n = sock.read(&mut buf[have..]).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            have += n;
+            if let Some(h) = parse_http_head(&buf[..have]) {
+                break h;
+            }
+        };
+        if head.status != 200 {
+            return None;
+        }
+        let target = head.content_length.map(|cl| head.body_offset.saturating_add(cl));
+        while have < buf.len() {
+            if let Some(t) = target {
+                if have >= t {
+                    break;
+                }
+            }
+            match sock.read(&mut buf[have..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => have += n,
+            }
+        }
+        let body_end = target.map(|t| t.min(have)).unwrap_or(have);
+        parse_manifest(&buf[head.body_offset..body_end])
+    })
+    .await;
+    sock.abort();
+    res.ok().flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_ota(
+    stack: Stack<'static>,
+    server: SocketAddrV4,
+    flash: &mut FlashStorage<'_>,
+    pt_buf: &mut [u8; PARTITION_TABLE_MAX_LEN],
+    sector: &mut [u8; 4096],
+    rx: &mut [u8],
+    tx: &mut [u8],
+    manifest: Manifest,
+) -> Result<(), OtaError> {
+    let total = manifest.size as usize;
+    if total < 64 {
+        return Err(OtaError::BadImage);
+    }
+
+    // Stream firmware into the inactive OTA partition.
+    let next_slot = {
+        let mut updater = OtaUpdater::new(flash, pt_buf).map_err(|_| OtaError::Flash)?;
+        let (mut region, next_slot) = updater.next_partition().map_err(|_| OtaError::Flash)?;
+        if total > region.partition_size() {
+            return Err(OtaError::BadImage);
+        }
+
+        let mut sock = TcpSocket::new(stack, rx, tx);
+        sock.set_timeout(Some(Duration::from_secs(10)));
+        let mut req = [0u8; 160];
+        let req_len = get_request(SERVER, "/ota/firmware.bin", &mut req).ok_or(OtaError::Net)?;
+
+        let mut net = [0u8; 1024];
+        let download_res: Result<(), OtaError> = async {
+            with_timeout(Duration::from_secs(5), sock.connect((*server.ip(), server.port())))
+                .await
+                .map_err(|_| OtaError::Net)?
+                .map_err(|_| OtaError::Net)?;
+            with_timeout(Duration::from_secs(5), sock.write_all(&req[..req_len]))
+                .await
+                .map_err(|_| OtaError::Net)?
+                .map_err(|_| OtaError::Net)?;
+
+            // Read HTTP headers
+            let mut have = 0;
+            let head = loop {
+                if have == net.len() {
+                    return Err(OtaError::Net);
+                }
+                let n = with_timeout(Duration::from_secs(5), sock.read(&mut net[have..]))
+                    .await
+                    .map_err(|_| OtaError::Net)?
+                    .map_err(|_| OtaError::Net)?;
+                if n == 0 {
+                    return Err(OtaError::Net);
+                }
+                have += n;
+                if let Some(h) = parse_http_head(&net[..have]) {
+                    break h;
+                }
+            };
+            if head.status != 200 {
+                return Err(OtaError::Http(head.status));
+            }
+            if head.content_length != Some(total) {
+                return Err(OtaError::BadImage);
+            }
+
+            let mut written = 0usize;
+            let mut filled = (have - head.body_offset).min(total);
+            if filled > 0 {
+                sector[..filled]
+                    .copy_from_slice(&net[head.body_offset..head.body_offset + filled]);
+            }
+            let mut checked_hdr = false;
+            if filled >= 24 {
+                if !validate_image_header(&sector[..filled]) {
+                    return Err(OtaError::BadImage);
+                }
+                checked_hdr = true;
+            }
+            if filled > 0 && (filled == sector.len() || written + filled == total) {
+                region.write(written as u32, &sector[..filled]).map_err(|_| OtaError::Flash)?;
+                written += filled;
+                filled = 0;
+            }
+
+            while written + filled < total {
+                if state() != State::Updating {
+                    return Err(OtaError::Aborted);
+                }
+                let n = with_timeout(Duration::from_secs(10), sock.read(&mut net[..]))
+                    .await
+                    .map_err(|_| OtaError::Net)?
+                    .map_err(|_| OtaError::Net)?;
+                if n == 0 {
+                    return Err(OtaError::Net);
+                }
+
+                let mut off = 0;
+                while off < n && written + filled < total {
+                    let remaining_total = total - (written + filled);
+                    let take = (sector.len() - filled).min(n - off).min(remaining_total);
+                    sector[filled..filled + take].copy_from_slice(&net[off..off + take]);
+                    filled += take;
+                    off += take;
+
+                    if !checked_hdr && filled >= 24 {
+                        if !validate_image_header(&sector[..filled]) {
+                            return Err(OtaError::BadImage);
+                        }
+                        checked_hdr = true;
+                    }
+
+                    if filled == sector.len() || written + filled == total {
+                        region.write(written as u32, &sector[..filled]).map_err(|_| OtaError::Flash)?;
+                        written += filled;
+                        filled = 0;
+                        // Yield between 4 KB flash writes so Wi-Fi/TCP stay responsive.
+                        Timer::after_millis(1).await;
+                    }
+                }
+            }
+            if written != total || !checked_hdr {
+                return Err(OtaError::BadImage);
+            }
+            Ok(())
+        }
+        .await;
+        sock.abort();
+        download_res?;
+        next_slot
+    };
+
+    // Verify the written image directly from flash before touching otadata.
+    let verified = {
+        let pt = read_partition_table(flash, pt_buf).map_err(|_| OtaError::Flash)?;
+        let part = pt
+            .find_partition(PartitionType::App(next_slot))
+            .map_err(|_| OtaError::Flash)?
+            .ok_or(OtaError::Flash)?;
+        part.sha256(flash).map_err(|_| OtaError::BadImage)?
+    };
+    if verified != manifest.sha256 {
+        return Err(OtaError::BadImage);
+    }
+
+    // Only activate the new slot once flash verification succeeds.
+    let mut updater = OtaUpdater::new(flash, pt_buf).map_err(|_| OtaError::Flash)?;
+    updater.activate_next_partition().map_err(|_| OtaError::Flash)?;
+    updater.set_current_ota_state(OtaImageState::New).map_err(|_| OtaError::Flash)?;
+    Ok(())
+}

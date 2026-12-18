@@ -8,6 +8,7 @@ license = "MIT"
 esp-hal                = { version = "~1.2.2", features = ["esp32s3", "log-04", "unstable"] }
 esp-rtos               = { version = "0.4.0", features = ["embassy", "esp-alloc", "esp-radio", "esp32s3", "log-04"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
+esp-storage            = { version = "0.10.0", features = ["esp32s3", "critical-section"] }
 esp-backtrace          = { version = "0.20.0", features = ["esp32s3", "panic-handler", "println"] }
 esp-println            = { version = "0.18.0", features = ["esp32s3", "log-04"] }
 esp-alloc              = { version = "0.11.0", features = ["esp32s3"] }

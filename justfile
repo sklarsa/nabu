@@ -3,9 +3,17 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Build and flash over USB
+# Build and flash over USB (installs the dual-OTA partition table)
 flash:
     . scripts/env.sh && cargo run --release
+
+# Build an OTA firmware image and stage it for the server (board pulls it automatically when Ready)
+ota:
+    . scripts/env.sh && cargo build --release \
+        && mkdir -p server/ota \
+        && espflash save-image --chip esp32s3 --flash-size 4mb --partition-table partitions.csv \
+            target/xtensa-esp32s3-none-elf/release/nabu server/ota/firmware.bin.tmp \
+        && mv server/ota/firmware.bin.tmp server/ota/firmware.bin
 
 # Server stack (docs/api.md): speaches, SearXNG, egress proxy, the bot. Needs server/.env.
 up:

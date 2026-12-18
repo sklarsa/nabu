@@ -4,5 +4,6 @@ nabu.local.toml
 compose.override.yml
 plugins/
 private/
+ota/
 __pycache__/
 *.pyc

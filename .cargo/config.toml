@@ -1,5 +1,5 @@
 [target.xtensa-esp32s3-none-elf]
-runner = "espflash flash --chip esp32s3"
+runner = "espflash flash --chip esp32s3 --flash-size 4mb --partition-table partitions.csv"
 
 [env]
 ESP_LOG = "info"

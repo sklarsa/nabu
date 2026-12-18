@@ -6,3 +6,4 @@ pub mod audio;
 pub mod wake;
 pub mod telemetry;
 pub mod ws;
+pub mod ota;

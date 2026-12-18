@@ -47,6 +47,20 @@ speaking, answers, takes follow-ups, and closes the socket when the conversation
 
 Both directions: **16 kHz, signed 16-bit little-endian, mono, no header.** Fixed; no negotiation.
 
+## OTA Firmware Updates
+
+While idle (`Ready`), the device polls `GET /ota/manifest` on startup and every 30 s:
+
+- `GET /ota/manifest` — returns `200` with `{"sha256":"<64-hex>","size":<bytes>}` (the ESP-IDF
+  app image's appended validation SHA-256 and byte length), or `404` when no firmware is staged.
+- `GET /ota/firmware.bin` — serves the raw ESP-IDF app image (`espflash save-image`) with
+  `Content-Length`.
+
+If `sha256` differs from the booted partition's validation digest, the board enters `Updating`
+(Processing + Playing LEDs on, wake word paused), streams the image into the inactive OTA slot
+(`ota_0` / `ota_1`), verifies the written partition's SHA-256 directly from flash, flips the active
+slot in `otadata`, and reboots.
+
 ## Try it
 
 `server/client.py` plays the device against a running server:

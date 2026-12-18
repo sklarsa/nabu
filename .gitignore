@@ -9,3 +9,5 @@ server/plugins/
 server/private/
 tap/
 radiance/.env
+server/ota/*.bin
+server/ota/*.tmp

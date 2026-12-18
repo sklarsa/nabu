@@ -765,6 +765,7 @@ def register_builtin_utility_tools(
     if builtins_cfg.get("end_session", True):
         registry.add_function(end_conversation, trust="read_only", timeout=2.0, source="builtin")
         registry.add_prompt(
-            "When the user says goodbye, thanks/that's all, never mind, or stop, call end_conversation "
-            "and reply with at most a 1 to 3 word sign-off."
+            "When the user says goodbye, thanks/that's all, never mind, or stop, you MUST call "
+            "end_conversation to hang up the microphone (just saying goodbye leaves the mic open); "
+            "then reply with at most a 1 to 3 word sign-off."
         )

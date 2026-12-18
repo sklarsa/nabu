@@ -135,7 +135,7 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         Interface::station(),
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<8>, StackResources::<8>::new()),
+        mk_static!(StackResources<10>, StackResources::<10>::new()),
         seed,
     );
     spawner.spawn(connection(controller).unwrap());
@@ -185,6 +185,7 @@ async fn main(spawner: Spawner) -> ! {
     let server: SocketAddrV4 = SERVER.parse().expect("NABU_SERVER must be ip:port");
     let flash = FlashStorage::new(p.FLASH);
     spawner.spawn(ota_task(stack, server, flash).unwrap());
+    spawner.spawn(device_task(stack, server).unwrap());
     spawner.spawn(
         session_task(Session {
             stack,
@@ -329,34 +330,81 @@ impl From<WsError> for SessionError {
     }
 }
 
+/// Set by `device_task` when the server signals a pending alert on `/device`.
+static ALERT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Atomically transitions Ready -> Alerting so a wake word, BOOT press, or OTA cannot collide.
+fn try_begin_alert() -> bool {
+    let started = MACHINE.lock(|m| {
+        let mut m = m.borrow_mut();
+        if m.state == State::Ready {
+            m.on(Event::AlertStart);
+            true
+        } else {
+            false
+        }
+    });
+    if started {
+        LEDS_CHANGED.signal(());
+    }
+    started
+}
+
+enum Trigger {
+    Session,
+    Alert,
+}
+
 #[embassy_executor::task]
 async fn session_task(mut s: Session) {
     loop {
         #[cfg(feature = "selftest")]
         s.self_test().await;
-        wait_trigger(s.button).await;
-        match s.run().await {
-            Ok(()) => send(Event::Closed),
-            Err(e) => {
-                warn!("session failed: {e:?}");
-                send(Event::Failed)
+        match wait_trigger(s.button).await {
+            Trigger::Session => {
+                match s.run().await {
+                    Ok(()) => send(Event::Closed),
+                    Err(e) => {
+                        warn!("session failed: {e:?}");
+                        send(Event::Failed)
+                    }
+                }
+                info!("session over");
+            }
+            Trigger::Alert => {
+                match s.run_alert().await {
+                    Ok(dismissed) => {
+                        if !dismissed {
+                            send(Event::Closed);
+                        }
+                        info!("alert over (dismissed={dismissed})");
+                    }
+                    Err(e) => {
+                        warn!("alert failed: {e:?}");
+                        send(Event::Failed);
+                    }
+                }
             }
         }
-        info!("session over");
         wait_button(s.button, false).await;
     }
 }
 
-/// Returns once a session is to start: the wake word (the mic task moved the machine to
-/// Opening) or BOOT held 20 ms while Ready.
-async fn wait_trigger(b: &Input<'static>) {
+/// Returns once a session or pending server alert is to start.
+async fn wait_trigger(b: &Input<'static>) -> Trigger {
     let mut held = 0;
     loop {
         match state() {
-            State::Opening => return,
+            State::Opening => return Trigger::Session,
             State::Ready if held >= 4 => {
                 send(Event::Pressed);
-                return;
+                return Trigger::Session;
+            }
+            State::Ready if ALERT_PENDING.swap(false, Ordering::AcqRel) => {
+                if try_begin_alert() {
+                    return Trigger::Alert;
+                }
+                ALERT_PENDING.store(true, Ordering::Release);
             }
             _ => {}
         }
@@ -383,16 +431,21 @@ async fn play_chime(amp: I2sTx<'static, Blocking>, buf: DmaTxStreamBuf) -> (I2sT
     player.drain().await
 }
 
-/// Connects and upgrades. Returns how many bytes after the handshake reply are already in
+/// Connects and upgrades `path`. Returns how many bytes after the handshake reply are already in
 /// `buf` (the start of the server's first frames).
-async fn open(sock: &mut TcpSocket<'_>, server: SocketAddrV4, buf: &mut [u8]) -> Result<(usize, usize), SessionError> {
+async fn open_ws(
+    sock: &mut TcpSocket<'_>,
+    server: SocketAddrV4,
+    path: &str,
+    buf: &mut [u8],
+) -> Result<(usize, usize), SessionError> {
     let ep = (*server.ip(), server.port());
     match with_timeout(Duration::from_secs(3), sock.connect(ep)).await {
         Ok(Ok(())) => {}
         _ => return Err(SessionError::Connect),
     }
     let mut req = [0u8; 256];
-    let n = handshake_request(SERVER, "/session", &mut req);
+    let n = handshake_request(SERVER, path, &mut req);
     put(sock, &req[..n]).await?;
     let mut have = 0;
     loop {
@@ -446,8 +499,11 @@ impl Session {
         let mut sock = TcpSocket::new(self.stack, &mut self.rx[..], &mut self.tx[..]);
         sock.set_timeout(Some(Duration::from_secs(15))); // backstop; the 10 s silence check is tighter
         let mut net = [0u8; 1024];
-        let ((amp, amp_buf), opened) =
-            join(play_chime(self.amp.take().unwrap(), self.amp_buf.take().unwrap()), open(&mut sock, self.server, &mut net)).await;
+        let ((amp, amp_buf), opened) = join(
+            play_chime(self.amp.take().unwrap(), self.amp_buf.take().unwrap()),
+            open_ws(&mut sock, self.server, "/session", &mut net),
+        )
+        .await;
         let mut player = Player::new(amp, amp_buf);
         let result = match opened {
             Ok((head, have)) => {
@@ -466,6 +522,194 @@ impl Session {
         let (amp, buf) = player.drain().await;
         (self.amp, self.amp_buf) = (Some(amp), Some(buf));
         result
+    }
+
+    /// Plays a proactive alert from `GET /alert` (timer ring / announcement). Returns `Ok(true)`
+    /// when dismissed early by "Okay Nabu" or BOOT, `Ok(false)` when the server finished cleanly.
+    async fn run_alert(&mut self) -> Result<bool, SessionError> {
+        let mut sock = TcpSocket::new(self.stack, &mut self.rx[..], &mut self.tx[..]);
+        sock.set_timeout(Some(Duration::from_secs(15)));
+        let mut net = [0u8; 1024];
+        let mut player = Player::new(self.amp.take().unwrap(), self.amp_buf.take().unwrap());
+        let result = match open_ws(&mut sock, self.server, "/alert", &mut net).await {
+            Ok((head, have)) => {
+                info!("alert stream open");
+                play_alert(&mut sock, &mut player, self.button, &mut net, head, have).await
+            }
+            Err(e) => Err(e),
+        };
+        let _ = put_frame(&mut sock, Op::Close, &[]).await;
+        let _ = with_timeout(Duration::from_millis(300), sock.flush()).await;
+        drop(sock);
+        let (amp, buf) = match result {
+            Ok(false) => player.drain().await,
+            _ => player.stop_now(),
+        };
+        (self.amp, self.amp_buf) = (Some(amp), Some(buf));
+        result
+    }
+}
+
+/// Streams alert PCM from `/alert` until the server closes or the user stops it with
+/// "Okay Nabu" (which transitions Alerting -> Ready) or BOOT.
+async fn play_alert(
+    sock: &mut TcpSocket<'_>,
+    player: &mut Player,
+    button: &Input<'static>,
+    net: &mut [u8; 1024],
+    head: usize,
+    have: usize,
+) -> Result<bool, SessionError> {
+    let mut parser = Parser::new();
+    let mut carry = Carry::default();
+    let (mut joined, mut stereo) = ([0u8; 1025], [0u8; 1024 * 4]);
+    let (mut pending_pause, mut closed, mut pong) = (false, false, None::<([u8; 125], usize)>);
+    let (mut last_rx, mut last_ping) = (Instant::now(), Instant::now());
+    let (mut armed, mut held) = (button.is_high(), 0);
+    let mut first = Some((head, have));
+    loop {
+        if state() != State::Alerting {
+            info!("alert: dismissed");
+            return Ok(true);
+        }
+        armed |= button.is_high();
+        held = if armed && button.is_low() { held + 1 } else { 0 };
+        if held >= 2 {
+            info!("alert: dismissed by BOOT");
+            send(Event::Pressed);
+            return Ok(true);
+        }
+        if last_ping.elapsed() >= Duration::from_secs(5) {
+            put_frame(sock, Op::Ping, &[]).await?;
+            last_ping = Instant::now();
+        }
+        if last_rx.elapsed() >= Duration::from_secs(15) {
+            return Err(SessionError::Timeout);
+        }
+        let (start, got) = match first.take() {
+            Some(f) => f,
+            None => match with_timeout(Duration::from_millis(10), sock.read(&mut net[..])).await {
+                Err(_) => continue,
+                Ok(Err(e)) => return Err(e.into()),
+                Ok(Ok(0)) => return Ok(false),
+                Ok(Ok(n)) => (0, n),
+            },
+        };
+        last_rx = Instant::now();
+        let mut audio = [0u8; 1024];
+        let mut audio_len = 0;
+        parser.feed(&net[start..got], |m| match m {
+            Msg::Binary(d) => {
+                audio[audio_len..audio_len + d.len()].copy_from_slice(d);
+                audio_len += d.len();
+            }
+            Msg::Text(t) => match event_type(t) {
+                Some(b"pause") => pending_pause = true,
+                _ => {}
+            },
+            Msg::Ping(d) => {
+                let mut p = [0u8; 125];
+                p[..d.len()].copy_from_slice(d);
+                pong = Some((p, d.len()));
+            }
+            Msg::Close => closed = true,
+        })?;
+        if audio_len > 0 {
+            let whole = carry.push(&audio[..audio_len], &mut joined);
+            let n = pcm_to_stereo(whole, &mut stereo);
+            player.play(&stereo[..n]).await;
+        }
+        if let Some((p, n)) = pong.take() {
+            put_frame(sock, Op::Pong, &p[..n]).await?;
+        }
+        if pending_pause {
+            pending_pause = false;
+            player.finish().await;
+        }
+        if closed {
+            return Ok(false);
+        }
+    }
+}
+
+/// Persistent lightweight control WebSocket (`GET /device`): receives `{"type":"alert"}` nudges
+/// from the server whenever a timer expires or an announcement is queued.
+#[embassy_executor::task]
+async fn device_task(stack: Stack<'static>, server: SocketAddrV4) {
+    static RX: ConstStaticCell<[u8; 1024]> = ConstStaticCell::new([0; 1024]);
+    static TX: ConstStaticCell<[u8; 256]> = ConstStaticCell::new([0; 256]);
+    let rx = RX.take();
+    let tx = TX.take();
+    let mut net = [0u8; 512];
+
+    loop {
+        stack.wait_config_up().await;
+        let mut sock = TcpSocket::new(stack, &mut rx[..], &mut tx[..]);
+        sock.set_timeout(Some(Duration::from_secs(45)));
+        if let Ok((head, have)) = open_ws(&mut sock, server, "/device", &mut net).await {
+            info!("device: control channel connected");
+            let mut parser = Parser::new();
+            let (mut last_rx, mut last_ping) = (Instant::now(), Instant::now());
+            let mut first = Some((head, have));
+            loop {
+                if !stack.is_config_up() {
+                    break;
+                }
+                if last_ping.elapsed() >= Duration::from_secs(20) {
+                    if put_frame(&mut sock, Op::Ping, &[]).await.is_err() {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                }
+                if last_rx.elapsed() >= Duration::from_secs(45) {
+                    warn!("device: control channel timed out");
+                    break;
+                }
+                let (start, got) = match first.take() {
+                    Some(f) => f,
+                    None => match with_timeout(Duration::from_millis(100), sock.read(&mut net[..])).await {
+                        Err(_) => continue,
+                        Ok(Ok(n @ 1..)) => (0, n),
+                        Ok(_) => break,
+                    },
+                };
+                last_rx = Instant::now();
+                let mut closed = false;
+                let mut pong = None::<([u8; 125], usize)>;
+                if parser
+                    .feed(&net[start..got], |m| match m {
+                        Msg::Text(t) => {
+                            if event_type(t) == Some(b"alert") {
+                                info!("device: alert queued");
+                                ALERT_PENDING.store(true, Ordering::Release);
+                            }
+                        }
+                        Msg::Ping(d) => {
+                            let mut p = [0u8; 125];
+                            p[..d.len()].copy_from_slice(d);
+                            pong = Some((p, d.len()));
+                        }
+                        Msg::Close => closed = true,
+                        Msg::Binary(_) => {}
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some((p, n)) = pong.take() {
+                    if put_frame(&mut sock, Op::Pong, &p[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                if closed {
+                    break;
+                }
+            }
+            warn!("device: control channel disconnected");
+        }
+        sock.abort();
+        drop(sock);
+        Timer::after_secs(5).await;
     }
 }
 
@@ -655,6 +899,15 @@ impl Player {
             AMP_ON.store(false, Ordering::Relaxed);
             let (amp, buf) = t.stop();
             return (amp, buf);
+        }
+        self.idle.take().unwrap()
+    }
+
+    /// Stops playback immediately without draining trailing silence (for instant alert dismissal).
+    fn stop_now(mut self) -> (I2sTx<'static, Blocking>, DmaTxStreamBuf) {
+        if let Some(t) = self.running.take() {
+            AMP_ON.store(false, Ordering::Relaxed);
+            return t.stop();
         }
         self.idle.take().unwrap()
     }

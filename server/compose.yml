@@ -52,9 +52,11 @@ services:
     volumes:
       - ./nabu.toml:/app/nabu.toml:ro
       - ./ota:/app/ota:ro
+      - nabu-data:/data
     # Private overrides (nabu.local.toml, plugins/, MCP sidecars) go in a gitignored
     # server/compose.override.yml or a separate private repo compose file (see docs/plugins.md).
     ports: ["8080:8080"]
 
 volumes:
   hf-cache:
+  nabu-data:

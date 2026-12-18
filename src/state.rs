@@ -17,6 +17,9 @@ pub enum State {
     Speaking,
     /// Firmware OTA download and flash write in progress; wake word and sessions paused.
     Updating,
+    /// Playing a proactive server alert (timer ring / announcement). Wake word stays active
+    /// so saying "Okay Nabu" (or pressing BOOT) silences and dismisses it immediately.
+    Alerting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub enum Event {
     OtaStart,
     /// OTA firmware update failed; returns to Ready with the error LED lit.
     OtaFailed,
+    /// Proactive server alert started while Ready.
+    AlertStart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +89,9 @@ impl Machine {
             (_, Failed) if in_session => (Ready, true),
             (Ready, OtaStart) => (Updating, false),
             (Updating, OtaFailed) => (Ready, true),
+            (Ready, AlertStart) => (Alerting, false),
+            (Alerting, Woke | Pressed | Closed) => (Ready, false),
+            (Alerting, Failed) => (Ready, true),
             _ => (self.state, self.error),
         };
     }
@@ -99,17 +107,18 @@ impl Machine {
         matches!(self.state, State::Opening | State::Listening | State::Thinking | State::Speaking)
     }
 
-    /// The wake word is listened for in Ready only (the reply can't re-trigger it).
+    /// The wake word is listened for in Ready and Alerting (no warm-up reset between them, so
+    /// saying "Okay Nabu" stops a ringing timer immediately).
     pub fn mode(&self) -> Mode {
-        if self.state == State::Ready { Mode::Word } else { Mode::Off }
+        if matches!(self.state, State::Ready | State::Alerting) { Mode::Word } else { Mode::Off }
     }
 
     pub fn leds(&self) -> Leds {
         Leds {
             ready: self.state == State::Ready,
-            recording: matches!(self.state, State::Opening | State::Listening),
+            recording: matches!(self.state, State::Opening | State::Listening | State::Alerting),
             processing: matches!(self.state, State::Thinking | State::Updating),
-            playing: matches!(self.state, State::Speaking | State::Updating),
+            playing: matches!(self.state, State::Speaking | State::Updating | State::Alerting),
             error: self.error,
         }
     }
@@ -261,5 +270,38 @@ mod tests {
         let mut busy = at(State::Listening, false);
         busy.on(OtaStart);
         assert_eq!(busy.state, State::Listening);
+    }
+
+    #[test]
+    fn alerting_keeps_wake_word_on_and_dismisses_on_woke_or_boot() {
+        let mut m = at(State::Ready, false);
+        m.on(AlertStart);
+        assert_eq!((m.state, m.error), (State::Alerting, false));
+        assert_eq!(m.mode(), Mode::Word);
+        assert!(!m.capturing());
+        assert!(!m.in_session());
+        assert!(m.leds().recording && m.leds().playing && !m.leds().ready);
+
+        // "Okay Nabu" immediately stops the alert and returns to Ready
+        m.on(Woke);
+        assert_eq!((m.state, m.error), (State::Ready, false));
+
+        // BOOT press also immediately stops the alert
+        m.on(AlertStart);
+        m.on(Pressed);
+        assert_eq!((m.state, m.error), (State::Ready, false));
+
+        // Server close ends cleanly; failure sets error LED
+        m.on(AlertStart);
+        m.on(Closed);
+        assert_eq!((m.state, m.error), (State::Ready, false));
+        m.on(AlertStart);
+        m.on(Failed);
+        assert_eq!((m.state, m.error), (State::Ready, true));
+
+        // AlertStart ignored while in a conversation
+        let mut busy = at(State::Speaking, false);
+        busy.on(AlertStart);
+        assert_eq!(busy.state, State::Speaking);
     }
 }

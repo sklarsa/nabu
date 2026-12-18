@@ -20,7 +20,9 @@ from fastapi import FastAPI, WebSocket
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame, EndFrame,
-                                   Frame, InputAudioRawFrame, OutputAudioRawFrame, TTSSpeakFrame)
+                                   Frame, InputAudioRawFrame, LLMFullResponseEndFrame,
+                                   LLMFullResponseStartFrame, OutputAudioRawFrame, TTSSpeakFrame,
+                                   TTSStartedFrame)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -154,6 +156,38 @@ class Turns:
         self._idle_secs, self._reply_secs = idle_secs, reply_secs
         self._idle = self._reply = None
         self._sorry = False
+        self._ending = False
+        self._end_response_started = False
+        self._end_saw_speech = False
+        self._end_sent = False
+
+    @property
+    def ending(self) -> bool:
+        return self._ending
+
+    def request_end(self):
+        self._ending = True
+        self._end_response_started = False
+        self._end_saw_speech = False
+
+    def llm_response_started(self):
+        if self._ending:
+            self._end_response_started = True
+
+    def speech_started(self):
+        if self._ending:
+            self._end_saw_speech = True
+
+    async def llm_response_ended(self):
+        if self._ending and self._end_response_started and not self._end_saw_speech:
+            await self._finish()
+
+    async def bot_stopped(self) -> bool:
+        """Return True when the session is ending so the caller skips sending `listening`."""
+        if self._ending:
+            await self._finish()
+            return True
+        return False
 
     def opened(self):
         self._arm_idle()
@@ -169,6 +203,8 @@ class Turns:
     def bot_started(self):
         self._cancel()
         self._sorry = False
+        if self._ending:
+            self._end_saw_speech = True
 
     def error(self) -> bool:
         first, self._sorry = not self._sorry, True
@@ -176,6 +212,14 @@ class Turns:
 
     def closed(self):
         self._cancel()
+
+    async def _finish(self):
+        if self._end_sent:
+            return
+        self._end_sent = True
+        self._cancel()
+        logger.info("ending session on tool request")
+        await self._end()
 
     def _arm_idle(self):
         self._idle = asyncio.create_task(self._after_idle())
@@ -193,6 +237,9 @@ class Turns:
 
     async def _no_reply(self):
         await asyncio.sleep(self._reply_secs)
+        if self._ending:
+            await self._finish()
+            return
         logger.info("turn got no reply: giving the turn back")
         await self._send({"type": "listening"})
         self._reply = None
@@ -208,8 +255,18 @@ class Events(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        if isinstance(frame, BotStartedSpeakingFrame):
+        if isinstance(frame, LLMFullResponseStartFrame):
+            self._turns.llm_response_started()
+        elif isinstance(frame, TTSStartedFrame):
+            self._turns.speech_started()
+        elif isinstance(frame, BotStartedSpeakingFrame):
             self._turns.bot_started()
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            await self._turns.llm_response_ended()
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            if await self._turns.bot_stopped():
+                await self.push_frame(frame, direction)
+                return
         if (e := event_for(frame)) is not None:
             await self._send(e)
         await self.push_frame(frame, direction)
@@ -253,8 +310,12 @@ async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None 
         model=L["model"], max_tokens=L["max_tokens"], extra=dict(L.get("extra", {}))))
     tts = make_tts(T)
 
+    async def end():
+        await task.queue_frame(EndFrame())
+
+    turns = Turns(send, end, cfg["idle_secs"], cfg.get("reply_secs", 15))
     log_text = cfg.get("log_text", False)
-    tool_session = registry.new_session(log_text=log_text)
+    tool_session = registry.new_session(log_text=log_text, on_end=turns.request_end)
     if registry.tools:
         registry.register_pipecat(llm, tool_session)
 
@@ -266,10 +327,6 @@ async def run_session(ws: WebSocket, cfg: dict, registry: PluginRegistry | None 
         user_mute_strategies=[AlwaysUserMuteStrategy()],
         user_idle_timeout=cfg["idle_secs"]))
 
-    async def end():
-        await task.queue_frame(EndFrame())
-
-    turns = Turns(send, end, cfg["idle_secs"], cfg.get("reply_secs", 15))
     task = PipelineTask(Pipeline([transport.input(), stt, agg.user(), llm, tts,
                                   transport.output(), Events(send, turns), agg.assistant()]),
                         params=PipelineParams(enable_metrics=True))

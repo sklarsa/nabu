@@ -150,13 +150,22 @@ class ToolSpec:
 class ToolSession:
     """Per-conversation tool execution context (guardrails, per-turn hooks, session data)."""
 
-    def __init__(self, registry: "PluginRegistry", *, log_text: bool = False):
+    def __init__(self, registry: "PluginRegistry", *, log_text: bool = False,
+                 on_end: Callable[[], None] | None = None):
         self.registry = registry
         self.log_text = log_text
         self.data: dict[str, Any] = {}
         self.tainted = False
+        self.end_requested = False
+        self._on_end = on_end
         for hook in registry._session_hooks:
             hook(self)
+
+    def request_end(self):
+        """Signal that the conversation should end cleanly after this turn's reply."""
+        self.end_requested = True
+        if self._on_end is not None:
+            self._on_end()
 
     def new_turn(self):
         self.tainted = False
@@ -460,8 +469,9 @@ class PluginRegistry:
                 if strict:
                     raise
 
-    def new_session(self, *, log_text: bool = False) -> ToolSession:
-        return ToolSession(self, log_text=log_text)
+    def new_session(self, *, log_text: bool = False,
+                    on_end: Callable[[], None] | None = None) -> ToolSession:
+        return ToolSession(self, log_text=log_text, on_end=on_end)
 
     def openai_tools(self) -> list[dict[str, Any]]:
         return [spec.to_openai_tool() for spec in self._tools.values()]
@@ -546,6 +556,11 @@ async def build_registry(cfg: dict[str, Any], *, strict: bool = False) -> Plugin
     search_cfg = cfg.get("search")
     if isinstance(search_cfg, dict) and search_cfg.get("enabled", True) and "url" in search_cfg:
         register_builtin_web_tools(registry, search_cfg)
+
+    builtins_cfg = cfg.get("builtins")
+    if isinstance(builtins_cfg, dict) and builtins_cfg.get("enabled", True):
+        from utility_tools import register_builtin_utility_tools
+        register_builtin_utility_tools(registry, cfg, builtins_cfg)
 
     plugins_cfg = cfg.get("plugins")
     if isinstance(plugins_cfg, dict) and plugins_cfg.get("dir"):

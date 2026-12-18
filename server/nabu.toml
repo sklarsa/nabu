@@ -38,3 +38,8 @@ volume = 0.5  # reply loudness, 0..1: the speaker distorts near full scale
 url = "http://search:8080"
 proxy = "http://egress:4750"
 results = 5
+
+[builtins]
+conversions = true
+time = true
+end_session = true

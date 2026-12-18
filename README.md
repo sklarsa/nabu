@@ -104,9 +104,10 @@ update is writing, both the Processing (blue) and Playing (green) LEDs light tog
 | `egress` | [smokescreen](https://github.com/stripe/smokescreen) | `read_page` fetches go through it; refuses LAN/private addresses |
 
 The built-in tools are `web_search`, `read_page` (only opens URLs its own searches returned),
-`convert_units` (unit/temperature/cooking conversions), `world_clock`, `date_math`, and
-`end_conversation`. You can toggle built-ins under `[builtins]` in `server/nabu.toml`, or extend
-`nabu` with private personalization, drop-in Python plugins, and external MCP servers without
+`get_weather` (Open-Meteo, no API key), `convert_units` (unit/temperature/cooking conversions),
+`world_clock`, `date_math`, and `end_conversation`. You can toggle built-ins under `[builtins]` in
+`server/nabu.toml` (and set a default home location under `[weather]` in `nabu.local.toml`), or
+extend `nabu` with private personalization, drop-in Python plugins, and external MCP servers without
 putting anything private in this repo — see [docs/plugins.md](docs/plugins.md).
 Containers run read-only, non-root, with no host mounts but their config, and never the Docker
 socket. Searches and page fetches are the only traffic that leaves the network by default.

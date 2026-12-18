@@ -31,6 +31,16 @@ QUESTIONS = [
     ["What time is it in Tokyo?"],
     ["Who is the current prime minister of the United Kingdom?"],
     ["How tall is the Eiffel Tower?"],
+    # Built-in utility & fast info tool probes
+    ["What is 350 Fahrenheit in Celsius?"],
+    ["How many grams is one cup of flour?"],
+    ["How many days until Christmas?"],
+    ["What is 50 euros in dollars?"],
+    ["What is Nvidia trading at?"],
+    ["What is the top tech news right now?"],
+    ["Define ephemeral."],
+    ["Set a 10 minute pasta timer.", "Cancel the pasta timer."],
+    ["Thanks, that is all, goodbye."],
 ]
 
 
@@ -54,6 +64,7 @@ async def ask(client, L, schema, tool_session, messages):
 
 async def main(path):
     cfg = load_config(path)
+    cfg = {**cfg, "db_path": ":memory:"}  # never touch real persistent timers during benchmark
     L = cfg["llm"]
     client = AsyncOpenAI(api_key=L["key"], base_url=L["url"])
     registry = await build_registry(cfg)

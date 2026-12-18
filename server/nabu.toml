@@ -24,7 +24,7 @@ news, people), call web_search and answer only from the results; call read_page 
 snippets don't hold the answer. Answer from your own knowledge only for jokes, opinions, advice \
 and general explanations. Never mention searching or reading. Reply with at most 25 words: one \
 sentence, two at most. Lead with the answer. For recipes and how-tos give just the gist. Plain \
-speech: no lists, markdown, preamble, or follow-up questions."""
+speech: no lists, markdown, emojis, preamble, or follow-up questions."""
 
 [tts]
 url = "http://192.168.7.73:8100/v1"

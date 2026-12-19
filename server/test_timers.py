@@ -99,7 +99,7 @@ class TimerManagerTest(unittest.IsolatedAsyncioTestCase):
             "builtins": {"conversions": False, "time": False, "end_session": False,
                          "weather": False, "timers": True, "voice_style": False,
                          "wikipedia": False, "finance": False, "news": False, "dictionary": False,
-                         "sports": False, "tides": False},
+                         "sports": False, "tides": False, "lists": False},
         })
         self.addAsyncCleanup(reg.aclose)
         self.assertEqual([t.name for t in reg.tools], ["set_timer", "check_timers", "modify_timer"])

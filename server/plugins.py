@@ -593,6 +593,12 @@ async def build_registry(
         register_builtin_info_tools(registry, cfg, builtins_cfg)
         from sports_tides import register_builtin_sports_and_tides
         register_builtin_sports_and_tides(registry, cfg, builtins_cfg)
+        if builtins_cfg.get("lists", True):
+            from lists import ListManager, register_builtin_list_tools
+            lcfg = cfg.get("lists") if isinstance(cfg.get("lists"), dict) else {}
+            lm = ListManager(db_path=lcfg.get("db_path") or cfg.get("db_path"))
+            register_builtin_list_tools(registry, lm)
+            registry.add_shutdown_hook(lm.close)
 
     plugins_cfg = cfg.get("plugins")
     if isinstance(plugins_cfg, dict) and plugins_cfg.get("dir"):

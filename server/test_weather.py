@@ -125,7 +125,7 @@ class WeatherClientTest(unittest.IsolatedAsyncioTestCase):
         off = {
             "conversions": False, "time": False, "end_session": False, "timers": False,
             "voice_style": False, "wikipedia": False, "finance": False, "news": False,
-            "dictionary": False, "sports": False, "tides": False,
+            "dictionary": False, "sports": False, "tides": False, "lists": False,
         }
         reg_on = await build_registry({"builtins": {**off, "weather": True}})
         self.assertEqual([t.name for t in reg_on.tools], ["get_weather"])

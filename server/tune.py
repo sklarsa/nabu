@@ -42,6 +42,7 @@ QUESTIONS = [
     ["What are the NBA scores today?"],
     ["When is high tide today and what's the water temperature?"],
     ["Set a 10 minute pasta timer.", "Cancel the pasta timer."],
+    ["Add buy milk to my to-do list.", "What's on my to-do list?", "Check off buy milk from my to-do list."],
     ["Thanks, that is all, goodbye."],
 ]
 
